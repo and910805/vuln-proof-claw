@@ -25,6 +25,12 @@
 > GET/HEAD operations through the existing scope, DNS, evidence, and budget controls.
 > It does not authenticate, submit forms, invoke external scanners, or send exploit payloads.
 
+## Responsibility and data handling
+
+A responsible reviewer should be able to tell who approved the work, what information may be retained and who can see the results. Record the scope and retention period before any review. Keep raw evidence in an access-controlled location, and exclude credentials, personal information and private infrastructure details from public issues.
+
+A generated report is a starting point for human review. Distinguish observed facts, unresolved questions and confirmed impact. Follow the [security policy](SECURITY.md) for sensitive reports. Items on the [roadmap](ROADMAP.md) describe plans and may change.
+
 ## Why vuln-proof-claw?
 
 A useful security result is more than a plausible vulnerability claim. It needs a
