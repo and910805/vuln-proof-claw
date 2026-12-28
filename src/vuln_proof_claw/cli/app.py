@@ -71,6 +71,8 @@ from vuln_proof_claw.persistence.session import (
 )
 from vuln_proof_claw.reporting.bundle import verify_disclosure_bundle
 
+_SECONDS_PER_MINUTE = 60.0
+
 app = typer.Typer(
     add_completion=False,
     help="Evidence-driven autonomous Web and API security testing platform.",
@@ -424,10 +426,13 @@ def _reconnaissance(  # noqa: PLR0913 - each argument is a separate operator dec
     origins: frozenset[str],
     session_headers: Callable[[], tuple[tuple[str, str], ...]] | None,
     use_browser: bool,
+    rate: int,
 ) -> Reconnaissance | None:
     """Build the discovery source, or none when no entry point was given."""
     if base_url is None:
         return None
+    # Discovery hits the same host as probing, so it answers to the same limit.
+    interval_seconds = _SECONDS_PER_MINUTE / rate
     if use_browser:
         # The browser path carries its own session: it logs in through the page rather
         # than replaying a cookie, so the header supplier does not apply to it.
@@ -435,6 +440,7 @@ def _reconnaissance(  # noqa: PLR0913 - each argument is a separate operator dec
             scope=scope,  # type: ignore[arg-type]
             base_url=base_url,
             ignore_https_errors=tls is not None,
+            interval_seconds=interval_seconds,
         )
     return SpaReconnaissance(
         transport=PinnedAuthTransport(
@@ -446,6 +452,7 @@ def _reconnaissance(  # noqa: PLR0913 - each argument is a separate operator dec
         base_url=base_url,
         asset_origins=origins,
         session_headers=session_headers,
+        interval_seconds=interval_seconds,
     )
 
 
@@ -571,7 +578,8 @@ def mission_run_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named 
         int | None,
         typer.Option(
             "--rate",
-            help="Probe requests per minute. Defaults to, and is capped by, the "
+            min=1,
+            help="Discovery and probe requests per minute. Defaults to, and is capped by, the "
             "engagement's own per-domain limit.",
         ),
     ] = None,
@@ -651,10 +659,10 @@ def mission_run_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named 
                 raise MissionControllerError("engagement_scope_unavailable")
             prober = None
             session_headers: Callable[[], tuple[tuple[str, str], ...]] | None = None
+            authorized_rate = _sweep_rate(_mission_of(session, mission_id).budget, rate)
             if identities is not None:
-                budget = _mission_of(session, mission_id).budget
                 probing = _build_prober(
-                    identities, scope=scope, rate=_sweep_rate(budget, rate), tls=tls
+                    identities, scope=scope, rate=authorized_rate, tls=tls
                 )
                 prober = probing.prober
                 resolution = probing.resolution
@@ -690,6 +698,7 @@ def mission_run_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named 
                     origins=origins,
                     session_headers=session_headers,
                     use_browser=browser,
+                    rate=authorized_rate,
                 ),
                 prober=prober,
                 probe_mutating=probe_mutating,

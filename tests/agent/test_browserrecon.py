@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from vuln_proof_claw.agent.browserrecon import BrowserReconnaissance
 from vuln_proof_claw.agent.endpoints import EndpointRisk
-from vuln_proof_claw.automation.browser import BrowserRunResult, ObservedRequest
+from vuln_proof_claw.automation.browser import (
+    BrowserRunResult,
+    BrowserVisitError,
+    ObservedRequest,
+)
 from vuln_proof_claw.policy.scope import EngagementScope
 
 NOW = datetime(2026, 10, 5, 13, 0, tzinfo=UTC)
@@ -155,6 +161,53 @@ def test_the_visit_stays_inside_the_engagement_scope() -> None:
     runner = StubRunner(requests=())
     build(runner).discover(at=NOW)
 
-    request = runner.seen[0]
-    assert HOST in request.allowed_hosts  # type: ignore[attr-defined]
-    assert request.allowed_ports == frozenset({443})  # type: ignore[attr-defined]
+    assert runner.seen[0].scope is SCOPE  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("rules", "reason"),
+    [
+        ({"denied_paths": ("/admin",)}, "path denied"),
+        ({"allowed_paths": ("/app",)}, "path not allowed"),
+        ({"allowed_schemes": ("http",)}, "scheme not allowed"),
+        ({"denied_cidrs": (f"{HOST}/32",)}, "network denied"),
+        ({"valid_until": datetime.now(UTC) - timedelta(days=1)}, "engagement expired"),
+        ({"valid_from": datetime.now(UTC) + timedelta(days=1)}, "engagement not started"),
+    ],
+)
+def test_an_entry_the_scope_refuses_never_reaches_the_browser(
+    rules: dict[str, object], reason: str
+) -> None:
+    allowed: dict[str, object] = {"allowed_cidrs": ("10.26.0.0/24",)}
+    runner = StubRunner()
+    recon = BrowserReconnaissance(
+        scope=EngagementScope.create(**{**allowed, **rules}),  # type: ignore[arg-type]
+        base_url=f"{BASE}admin/",
+        runner=runner,  # type: ignore[arg-type]
+    )
+
+    result = recon.discover(at=NOW)
+
+    assert runner.seen == []
+    assert reason in result.errors[0]
+
+
+def test_a_failed_visit_is_still_charged_for_what_it_sent() -> None:
+    sent = observed("GET", BASE, "document")
+    recon = build(StubRunner(explode=BrowserVisitError("timed out", (sent,))))
+
+    assert recon.discover(at=NOW).sent_at == (NOW,)
+
+
+def test_a_visit_ending_on_an_error_page_is_attributed_to_the_target() -> None:
+    """The base URL names the asset and the budget's host, so it has to be the target."""
+    recon = build(StubRunner())
+    ended = BrowserRunResult(
+        final_url="chrome-error://chromewebdata/",
+        title="",
+        status_code=None,
+        screenshot=b"",
+        blocked_requests=(),
+    )
+
+    assert recon._landed_on(ended) == BASE
