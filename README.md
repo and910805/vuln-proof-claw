@@ -153,7 +153,7 @@ A generated report is a starting point for human review. Distinguish observed fa
 - **No scanners or exploits run yet.** The API can plan Shell, Python, Nmap, httpx, Nuclei, password and proof-of-concept actions and check them against policy, but no shipped component executes those plans. The other catalogued tools are listed only.
 - **Requests come from the main process.** The isolated worker container and its Docker controls exist in the code but are not connected to assessments or missions.
 - **Mission probes are recorded differently.** Endpoint discovery and account comparison are summarised in the audit log, but do not create approval actions or evidence records.
-- **Mission discovery has looser controls.** Account comparison keeps to the engagement's rate limit. Endpoint discovery does not: it waits two seconds between requests, and the browser option loads pages at normal speed. The browser option also checks only host and port, so it can load paths your scope denies.
+- **The browser option judges hosts by name.** Every HTTP(S) request it makes is checked against the scope and the engagement's rate limit, but not against the address the name resolves to. It refuses all WebSocket connections. See [Safe automation](docs/SAFE_AUTOMATION.md).
 - **The console covers assessments and projects.** Its approval, evidence and finding pages are placeholders; use the API.
 - **A valid hash is not proof of a vulnerability.** It shows only that the stored records are consistent. A person still has to judge the claim.
 
