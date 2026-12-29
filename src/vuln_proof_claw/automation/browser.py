@@ -14,6 +14,11 @@ discovery source, and the classifier decides what may be called.
 
 from __future__ import annotations
 
+import asyncio
+import re
+import time
+from collections.abc import Awaitable, Coroutine
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import import_module
@@ -23,10 +28,37 @@ from urllib.parse import urlsplit
 from pydantic import SecretStr
 
 from vuln_proof_claw.domain.errors import DomainValidationError
+from vuln_proof_claw.policy.scope import EngagementScope, evaluate_scope
 
 _MAX_SELECTOR_LENGTH = 256
 _MIN_TIMEOUT_MS = 1_000
 _MAX_TIMEOUT_MS = 60_000
+_POLL_SECONDS: Final = 0.1
+
+#: Chromium flags for the traffic request interception never sees.
+#:
+#: A WebSocket handshake does not pass through the interception layer, and a worker's
+#: cannot be reached from the page either, so every socket is sent to a proxy that does
+#: not exist. HTTP and HTTPS stay direct, as they are for every other transport here;
+#: the bypass entry removes Chromium's implicit exemption for loopback. WebRTC is
+#: confined to the same dead proxy.
+_CONFINEMENT_ARGS: Final = (
+    "--proxy-server=http=direct://;https=direct://;socks=socks5://127.0.0.1:9",
+    "--proxy-bypass-list=<-loopback>",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    # Speculation rules prefetch and prerender without passing through interception, and
+    # no supported switch turns them off. This one leaves their queue no room to start.
+    "--enable-features=PrefetchSchedulerTesting:"
+    "kPrefetchSchedulerTestingActiveSetSizeLimitForBase/0/"
+    "kPrefetchSchedulerTestingActiveSetSizeLimitForBurst/0",
+)
+_PRELOAD_CHECK_SECONDS: Final = 1.0
+_PRELOAD_CHECK_PAGE: Final = (
+    '<script type="speculationrules">{"prefetch": [{"source": "list", '
+    '"eagerness": "immediate", "urls": ["/preloaded"]}]}</script>'
+)
+#: WebTransport speaks QUIC, which is neither intercepted nor proxied, and has no switch.
+_REMOVE_WEBTRANSPORT: Final = "delete globalThis.WebTransport"
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +114,9 @@ class LoginInstruction:
 @dataclass(frozen=True, slots=True)
 class BrowserRunRequest:
     target: str
-    allowed_hosts: frozenset[str]
+    allowed_hosts: frozenset[str] = frozenset()
+    """Hosts a run without an engagement may reach. Ignored in favour of ``scope``."""
+
     allowed_ports: frozenset[int] = frozenset({80, 443})
     login: LoginInstruction | None = None
     timeout_ms: int = 15_000
@@ -116,27 +150,61 @@ class BrowserRunRequest:
     what this machine received, not necessarily to what the target sent.
     """
 
+    scope: EngagementScope | None = None
+    """The engagement every request is held to, redirects and subresources included.
+
+    Give this whenever there is an engagement. ``allowed_hosts`` and ``allowed_ports``
+    can only say where a request may go; they cannot express a denied host, a path, a
+    scheme, or the authorization window.
+    """
+
+    interval_seconds: float = 0.0
+    """Least time between two requests leaving the browser. Zero does not pace."""
+
+    maximum_pacing_seconds: float = 240.0
+    """How long requests may be held back, in total, before the visit is cut short.
+
+    A page that polls would otherwise be paced for ever. Once this is spent nothing
+    further leaves the browser, and what was observed until then is the result, unless
+    it was spent before signing in could finish: that visit fails.
+    """
+
     def __post_init__(self) -> None:
         parsed = urlsplit(self.target)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise DomainValidationError("browser target must be an absolute HTTP URL")
-        normalized_hosts = frozenset(host.lower().rstrip(".") for host in self.allowed_hosts)
-        target_port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if parsed.hostname.lower().rstrip(".") not in normalized_hosts:
-            raise DomainValidationError("browser target host is outside the isolated session scope")
-        if target_port not in self.allowed_ports:
-            raise DomainValidationError("browser target port is outside the isolated session scope")
+        if self.scope is not None and self.allowed_hosts:
+            raise DomainValidationError("give either scope or allowed_hosts, not both")
+        if self.interval_seconds < 0 or self.maximum_pacing_seconds < 0:
+            raise DomainValidationError("browser pacing must not be negative")
+        object.__setattr__(
+            self,
+            "allowed_hosts",
+            frozenset(host.lower().rstrip(".") for host in self.allowed_hosts),
+        )
+        self._require_in_scope("browser target", self.target)
         if self.login is not None:
-            login_url = urlsplit(self.login.login_url)
-            login_host = login_url.hostname
-            if login_host is None or login_host.lower().rstrip(".") not in normalized_hosts:
-                raise DomainValidationError("login host is outside the isolated session scope")
-            login_port = login_url.port or (443 if login_url.scheme == "https" else 80)
-            if login_port not in self.allowed_ports:
-                raise DomainValidationError("login port is outside the isolated session scope")
+            self._require_in_scope("login", self.login.login_url)
         if not _MIN_TIMEOUT_MS <= self.timeout_ms <= _MAX_TIMEOUT_MS:
             raise DomainValidationError("browser timeout must be between 1 and 60 seconds")
-        object.__setattr__(self, "allowed_hosts", normalized_hosts)
+
+    @property
+    def enforced_scope(self) -> EngagementScope:
+        """The scope this run is held to, built from the host list when none was given."""
+        if self.scope is not None:
+            return self.scope
+        return EngagementScope.create(
+            allowed_hostnames=tuple(self.allowed_hosts),
+            allowed_ports=tuple(self.allowed_ports),
+            allowed_schemes=("http", "https"),
+        )
+
+    def _require_in_scope(self, label: str, url: str) -> None:
+        decision = evaluate_scope(url, self.enforced_scope, at=datetime.now(UTC))
+        if not decision.allowed:
+            raise DomainValidationError(
+                f"{label} {decision.reason.replace('_', ' ')}: outside the session scope"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +237,7 @@ class ObservedRequest:
 #: Resource types a browser fetches to render rather than to call an API. Excluded
 #: because an inventory of stylesheets and fonts is noise that buries the endpoints.
 _NOT_API: Final = frozenset(
-    {"stylesheet", "image", "font", "media", "manifest", "other"}
+    {"stylesheet", "image", "font", "media", "manifest", "other", "preflight"}
 )
 
 
@@ -181,6 +249,12 @@ class BrowserRunResult:
     screenshot: bytes
     blocked_requests: tuple[str, ...]
     observed_requests: tuple[ObservedRequest, ...] = ()
+    blocked_websockets: tuple[str, ...] = ()
+    """Sockets pages tried to open. None is ever connected, in scope or not: what
+    travels over one can be neither checked, paced, nor charged to the budget."""
+
+    pacing_exhausted: bool = False
+    """The visit was cut short because the request rate left no room to finish it."""
 
     @property
     def api_requests(self) -> tuple[ObservedRequest, ...]:
@@ -204,6 +278,189 @@ def inventory(requests: tuple[ObservedRequest, ...]) -> tuple[tuple[str, str], .
     return tuple(seen)
 
 
+class BrowserVisitError(RuntimeError):
+    """A visit failed part-way, after some requests had already left.
+
+    They are carried because the budget has to be charged for them regardless.
+    """
+
+    def __init__(self, message: str, observed_requests: tuple[ObservedRequest, ...]) -> None:
+        super().__init__(message)
+        self.observed_requests = observed_requests
+
+
+class _RequestGate:
+    """Decide, one request at a time, what may leave the browser and when.
+
+    Interception is enabled on the browser itself rather than through Playwright's
+    ``route``. A route handler is called for the first URL of a redirect chain only, so
+    an in-scope address answering 302 would carry the browser anywhere; here every hop
+    is paused in its own right, as are requests from popups and workers.
+    """
+
+    def __init__(self, session: Any, request: BrowserRunRequest) -> None:
+        self._session = session
+        self._scope = request.enforced_scope
+        self._interval = request.interval_seconds
+        self._pacing_left = request.maximum_pacing_seconds
+        self._turn = asyncio.Lock()
+        self._next_at = 0.0
+        self._waiting = 0
+        self._closed = False
+        self._tasks: set[asyncio.Task[None]] = set()
+        self.pacing_exhausted = False
+        self.blocked: list[str] = []
+        self.observed: list[ObservedRequest] = []
+
+    async def open(self) -> None:
+        self._session.on("Fetch.requestPaused", self._on_paused)
+        await self._session.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
+
+    def close(self) -> None:
+        """Let nothing further out."""
+        self._closed = True
+
+    def _on_paused(self, event: dict[str, Any]) -> None:
+        task = asyncio.ensure_future(self._answer(event))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _answer(self, event: dict[str, Any]) -> None:
+        outgoing = event["request"]
+        allowed = urlsplit(outgoing["url"]).scheme in {"about", "blob", "data"}
+        observation = None
+        if not allowed and await self._admit(outgoing["url"]):
+            allowed = True
+            observation = _observation(event)
+            self.observed.append(observation)
+        if allowed:
+            try:
+                await self._session.send(
+                    "Fetch.continueRequest", {"requestId": event["requestId"]}
+                )
+            except Exception as error:  # noqa: BLE001 - the browser may have gone
+                # The page gave this request up while it was held, so it never left. Any
+                # other failure is ambiguous, and stays charged.
+                if observation is not None and "Invalid InterceptionId" in str(error):
+                    self.observed = [item for item in self.observed if item is not observation]
+        else:
+            # The browser may have gone, or have cancelled the request, in the meantime.
+            with suppress(Exception):
+                await self._session.send(
+                    "Fetch.failRequest",
+                    {"requestId": event["requestId"], "errorReason": "BlockedByClient"},
+                )
+
+    async def _admit(self, url: str) -> bool:
+        if not self._in_scope(url):
+            return False
+        self._waiting += 1
+        try:
+            async with self._turn:
+                delay = self._next_at - time.monotonic()
+                if delay > self._pacing_left:
+                    self.pacing_exhausted = True
+                    self.close()
+                if self._closed:
+                    return False
+                if delay > 0:
+                    self._pacing_left -= delay
+                    await asyncio.sleep(delay)
+                    # The authorization window may have ended, or the visit, meanwhile.
+                    if self._closed or not self._in_scope(url):
+                        return False
+                self._next_at = time.monotonic() + self._interval
+                return True
+        finally:
+            self._waiting -= 1
+
+    def _in_scope(self, url: str) -> bool:
+        try:
+            allowed = evaluate_scope(url, self._scope, at=datetime.now(UTC)).allowed
+        except ValueError:
+            # A URL the policy cannot normalize is one it cannot vouch for.
+            allowed = False
+        if not allowed:
+            self.blocked.append(url)
+        return allowed
+
+    async def patiently[T](self, step: Awaitable[T], *, timeout_ms: int) -> T:
+        """Await a browser step, not counting time this gate itself held requests."""
+        task = asyncio.ensure_future(step)
+        remaining = timeout_ms / 1_000
+        while True:
+            started = time.monotonic()
+            done, _ = await asyncio.wait({task}, timeout=min(_POLL_SECONDS, remaining))
+            if done:
+                return task.result()
+            if not self._waiting:
+                remaining -= time.monotonic() - started
+            if remaining <= 0:
+                task.cancel()
+                raise TimeoutError(f"browser step exceeded {timeout_ms} ms")
+
+    async def settle(self, settle_ms: int) -> None:
+        """Wait until the application has had ``settle_ms`` with nothing held back."""
+        quiet = 0.0
+        while quiet < settle_ms / 1_000:
+            nap = min(_POLL_SECONDS, settle_ms / 1_000 - quiet)
+            await asyncio.sleep(nap)
+            quiet = 0.0 if self._waiting else quiet + nap
+
+
+def _observation(event: dict[str, Any]) -> ObservedRequest:
+    outgoing = event["request"]
+    headers = {name.lower() for name in outgoing.get("headers", {})}
+    preflight = outgoing["method"] == "OPTIONS" and "access-control-request-method" in headers
+    return ObservedRequest(
+        method=outgoing["method"],
+        url=outgoing["url"],
+        # A preflight is the browser asking permission, not the application calling.
+        resource_type="preflight" if preflight else event["resourceType"].lower(),
+        carried_body=bool(outgoing.get("hasPostData")),
+        sent_at=datetime.now(UTC),
+    )
+
+
+async def _require_no_preloading(browser: Any) -> None:
+    """Refuse a browser that preloads, tried on a page of our own on loopback.
+
+    The switch that stops it is internal to Chromium. A release that dropped it would let
+    a target's speculation rules reach refused addresses with nothing here noticing.
+    """
+    preloaded = asyncio.Event()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with suppress(OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            if (await reader.readuntil(b"\r\n\r\n")).startswith(b"GET /preloaded"):
+                preloaded.set()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n"
+                b"Content-Length: %d\r\n\r\n" % len(_PRELOAD_CHECK_PAGE)
+                + _PRELOAD_CHECK_PAGE.encode()
+            )
+            await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    context = None
+    try:
+        context = await browser.new_context()
+        page = await context.new_page()
+        await page.goto(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/")
+        with suppress(TimeoutError):
+            await asyncio.wait_for(preloaded.wait(), _PRELOAD_CHECK_SECONDS)
+    finally:
+        if context is not None:
+            await context.close()
+        server.close()
+    if preloaded.is_set():
+        raise RuntimeError(
+            "this Chromium preloads pages outside request interception, so it cannot be "
+            "held to the engagement scope; use another Chromium build"
+        )
+
+
 class IsolatedBrowserRunner:
     """Use a fresh Chromium process/context for exactly one bounded run."""
 
@@ -215,94 +472,89 @@ class IsolatedBrowserRunner:
                 "Playwright is not installed; install vuln-proof-claw[browser]"
             ) from error
 
-        blocked: list[str] = []
-        observed: list[ObservedRequest] = []
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(
                 headless=True,
-                args=["--disable-dev-shm-usage", "--no-first-run"],
+                args=["--disable-dev-shm-usage", "--no-first-run", *_CONFINEMENT_ARGS],
             )
             context: Any | None = None
             try:
+                await _require_no_preloading(browser)
+                # Before the target is opened, and fatal if refused: a browser that cannot be
+                # held to the scope does not get to make a request.
+                gate = _RequestGate(await browser.new_browser_cdp_session(), request)
+                await gate.open()
                 context = await browser.new_context(
                     accept_downloads=False,
                     ignore_https_errors=request.ignore_https_errors,
                     service_workers="block",
                 )
-                context.set_default_timeout(request.timeout_ms)
+                # The gate keeps the time; Playwright's own clock would count the
+                # seconds a request spends waiting for its turn.
+                context.set_default_timeout(0)
+                await context.add_init_script(_REMOVE_WEBTRANSPORT)
+                sockets: list[str] = []
 
-                def record(outgoing: Any) -> None:
-                    # Recorded after the route handler has already allowed it, so an
-                    # observation is never of a request that left the scope.
-                    observed.append(
-                        ObservedRequest(
-                            method=outgoing.method,
-                            url=outgoing.url,
-                            resource_type=outgoing.resource_type,
-                            carried_body=outgoing.post_data is not None,
-                            sent_at=datetime.now(UTC),
-                        )
-                    )
+                async def refuse_socket(socket: Any) -> None:
+                    sockets.append(socket.url)
+                    await socket.close()
 
-                context.on("request", record)
-
-                async def enforce_scope(route: Any) -> None:
-                    parsed_url = urlsplit(route.request.url)
-                    if parsed_url.scheme in {"about", "blob", "data"}:
-                        await route.continue_()
-                        return
-                    host = (parsed_url.hostname or "").lower().rstrip(".")
-                    port = parsed_url.port or (443 if parsed_url.scheme == "https" else 80)
-                    if (
-                        parsed_url.scheme not in {"http", "https"}
-                        or host not in request.allowed_hosts
-                        or port not in request.allowed_ports
-                    ):
-                        blocked.append(route.request.url)
-                        await route.abort("blockedbyclient")
-                    else:
-                        await route.continue_()
-
-                await context.route("**/*", enforce_scope)
-                page = await context.new_page()
-                if request.login is not None:
-                    await page.goto(request.login.login_url, wait_until="domcontentloaded")
-                    if request.login.open_selector is not None:
-                        await page.locator(request.login.open_selector).first.click()
-                        await page.wait_for_timeout(request.settle_ms)
-                    await page.locator(request.login.username_selector).fill(
-                        request.login.username.get_secret_value()
-                    )
-                    await page.locator(request.login.password_selector).fill(
-                        request.login.password.get_secret_value()
-                    )
-                    await page.locator(request.login.submit_selector).click()
-                    await page.wait_for_load_state("domcontentloaded")
-                    # A single-page application signs in over XHR and never navigates,
-                    # so the load state settles at once and the token has not been
-                    # stored yet. Leaving here would navigate away mid-login and then
-                    # observe an anonymous session that looks like a logged-in one.
-                    await page.wait_for_timeout(request.settle_ms)
-                    if request.login.continue_selector is not None:
-                        await page.locator(request.login.continue_selector).first.click()
-                        await page.wait_for_timeout(request.settle_ms)
-                response = None
-                if request.login is None or request.navigate_after_login:
-                    response = await page.goto(
-                        request.target, wait_until="domcontentloaded"
-                    )
-                # A single-page application fetches its data after the document is
-                # ready; returning here would record the boot requests and miss the API.
-                await page.wait_for_timeout(request.settle_ms)
-                return BrowserRunResult(
-                    final_url=page.url,
-                    title=await page.title(),
-                    status_code=response.status if response is not None else None,
-                    screenshot=await page.screenshot(full_page=True),
-                    blocked_requests=tuple(blocked),
-                    observed_requests=tuple(observed),
-                )
+                await context.route_web_socket(re.compile(""), refuse_socket)
+                try:
+                    return await self._visit(await context.new_page(), request, gate, sockets)
+                except Exception as error:
+                    raise BrowserVisitError(
+                        f"{type(error).__name__}: {error}", tuple(gate.observed)
+                    ) from error
             finally:
                 if context is not None:
                     await context.close()
                 await browser.close()
+
+    @staticmethod
+    async def _visit(
+        page: Any, request: BrowserRunRequest, gate: _RequestGate, sockets: list[str]
+    ) -> BrowserRunResult:
+        async def step(action: Coroutine[Any, Any, Any]) -> Any:
+            return await gate.patiently(action, timeout_ms=request.timeout_ms)
+
+        login = request.login
+        if login is not None:
+            await step(page.goto(login.login_url, wait_until="domcontentloaded"))
+            if login.open_selector is not None:
+                await step(page.locator(login.open_selector).first.click())
+                await gate.settle(request.settle_ms)
+            await step(
+                page.locator(login.username_selector).fill(login.username.get_secret_value())
+            )
+            await step(
+                page.locator(login.password_selector).fill(login.password.get_secret_value())
+            )
+            await step(page.locator(login.submit_selector).click())
+            await step(page.wait_for_load_state("domcontentloaded"))
+            # A single-page application signs in over XHR and never navigates,
+            # so the load state settles at once and the token has not been
+            # stored yet. Leaving here would navigate away mid-login and then
+            # observe an anonymous session that looks like a logged-in one.
+            await gate.settle(request.settle_ms)
+            if login.continue_selector is not None:
+                await step(page.locator(login.continue_selector).first.click())
+                await gate.settle(request.settle_ms)
+        response = None
+        if login is None or request.navigate_after_login:
+            response = await step(page.goto(request.target, wait_until="domcontentloaded"))
+        # A single-page application fetches its data after the document is
+        # ready; returning here would record the boot requests and miss the API.
+        await gate.settle(request.settle_ms)
+        # Rendering the full page can trigger lazy loads. The observation is over.
+        gate.close()
+        return BrowserRunResult(
+            final_url=page.url,
+            title=await step(page.title()),
+            status_code=response.status if response is not None else None,
+            screenshot=await step(page.screenshot(full_page=True)),
+            blocked_requests=tuple(gate.blocked),
+            observed_requests=tuple(gate.observed),
+            blocked_websockets=tuple(sockets),
+            pacing_exhausted=gate.pacing_exhausted,
+        )

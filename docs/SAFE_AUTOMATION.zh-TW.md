@@ -9,9 +9,24 @@ Action 與獨立比較結果；既有 Engagement Scope、風險政策、Approval
 ## Browser 與登入隔離
 
 `IsolatedBrowserRunner` 每次執行都建立新的 headless Chromium Process 與 Browser Context。
-登入 selector 與 `SecretStr` 憑證只存在記憶體；下載與 Service Worker 會被停用，非明確允許主機的
-Request 會被中止，Context 與 Process 一律在 `finally` 清除。結果只包含最終 URL、標題、狀態碼、
-Screenshot bytes 與遭阻擋的 Request URL，不包含登入資料或 Storage State。
+登入 selector 與 `SecretStr` 憑證只存在記憶體；下載與 Service Worker 會被停用，Context 與 Process
+一律在 `finally` 清除。結果只包含最終 URL、標題、狀態碼、Screenshot bytes、觀察到的 Request 與
+遭阻擋的 Request URL，不包含登入資料或 Storage State。
+
+瀏覽器發出的每個 HTTP(S) Request 在離開前都會依 Engagement Scope 檢查，包含導覽、子資源、彈出視窗、
+Worker，以及導向鏈的每一跳。拒絕的主機與網段、允許與拒絕的路徑、Scheme、連接埠與授權有效時間全部適用。
+`mission run --browser` 會傳入 Engagement Scope；直接建立 `BrowserRunRequest` 的程式應傳入 `scope`。
+`allowed_hosts` 與 `allowed_ports` 保留給沒有 Engagement 的執行，不能與 `scope` 併用。
+
+Request 會依 Engagement 的每分鐘上限拉開間隔，因此上限較低時，資源多的頁面需要數分鐘。若累計等待
+將超過四分鐘，該次造訪會提前結束，並回報到當時為止的觀察結果。若登入流程無法在這段時間內完成，則回報為失敗。
+
+Speculation Rules（預先擷取與預先轉譯）會繞過 Request 攔截，因此瀏覽器啟動時會用 Chromium 的內部開關
+將它停用。每次執行都會先用自己的 loopback 頁面確認；若瀏覽器仍會預先載入，就拒絕繼續。
+
+WebSocket 連線無論是否在 Scope 內一律拒絕，因為其流量無法檢查也無法限速。HTTP(S) 採直接連線，
+忽略系統 Proxy。WebTransport 會從頁面移除，但 Worker 內仍存在。主機只依名稱判斷：瀏覽器不像
+固定 DNS 的 HTTP Transport 那樣檢查解析後的位址。
 
 本機可選執行環境：
 

@@ -30,6 +30,14 @@ Notable changes are documented here. The format follows Keep a Changelog concept
 
 ### Security
 
+- `mission run --browser` now holds every browser HTTP(S) request to the full engagement
+  scope, including subresources, popups, workers, and each redirect hop. Previously only host
+  names and ports were compared, and redirect targets and WebSockets were not checked at all,
+  so denied hosts, denied or unlisted paths, disallowed schemes, and an expired window were not
+  enforced. WebSocket connections are now refused, speculation-rule preloading is disabled and
+  verified before each run, and the browser ignores any system proxy.
+- Endpoint discovery, with or without `--browser`, now follows the engagement's per-minute
+  request limit (or a lower `--rate`) instead of a fixed two-second gap or no pacing.
 - Passive HTTP findings and OpenAPI follow-up probes now use a reconstructed, integrity-checked
   stored capture bound to a successful Action, exact request parameters, and applicable approval.
   Error responses do not produce passive findings or seed discovery; cookie sensitivity inferred

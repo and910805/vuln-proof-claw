@@ -11,10 +11,30 @@ controls remain authoritative.
 
 `IsolatedBrowserRunner` creates a new headless Chromium process and Browser Context for
 one run. Login selectors and `SecretStr` credentials are supplied in memory. Downloads
-and Service Workers are disabled, requests outside the explicit host set are aborted,
-and the Context and process are closed in `finally`. Results contain the final URL,
-title, status, screenshot bytes, and blocked request URLs—never credentials or storage
-state.
+and Service Workers are disabled, and the Context and process are closed in `finally`.
+Results contain the final URL, title, status, screenshot bytes, observed requests, and
+blocked request URLs—never credentials or storage state.
+
+Every HTTP(S) request the browser makes is evaluated against the engagement scope before
+it leaves: navigations, subresources, popups, workers, and each hop of a redirect chain.
+Denied hosts and networks, allowed and denied paths, schemes, ports, and the
+authorization window all apply. `mission run --browser` passes the engagement scope;
+code constructing `BrowserRunRequest` directly should pass `scope`. `allowed_hosts` and
+`allowed_ports` remain for runs without an engagement and cannot be combined with it.
+
+Requests are spaced to the engagement's per-minute limit, so a page with many resources
+takes minutes at a low limit. A visit that would hold requests back for more than four
+minutes in total is cut short and reports what it observed until then. A sign-in that
+cannot finish within that time is reported as a failure instead.
+
+Speculation rules (prefetch and prerender) bypass request interception, so the browser
+starts with them disabled through a Chromium-internal switch. Each run first checks this
+against a loopback page of its own and refuses to continue if the browser still preloads.
+
+WebSocket connections are always refused, in scope or not, because their traffic can be
+neither checked nor paced. HTTP(S) connects directly and ignores any system proxy.
+WebTransport is removed from pages but not from workers. A hostname is judged by name:
+unlike the pinned HTTP transports, the browser does not check the address it resolves to.
 
 Install the optional local runtime with:
 

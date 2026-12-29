@@ -27,11 +27,14 @@ from vuln_proof_claw.agent.endpoints import classify_all
 from vuln_proof_claw.agent.recon import ReconResult
 from vuln_proof_claw.automation.browser import (
     BrowserRunRequest,
+    BrowserRunResult,
+    BrowserVisitError,
     IsolatedBrowserRunner,
     LoginInstruction,
     inventory,
 )
-from vuln_proof_claw.policy.scope import EngagementScope, normalize_target
+from vuln_proof_claw.domain.errors import DomainValidationError
+from vuln_proof_claw.policy.scope import EngagementScope, evaluate_scope
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,6 +51,9 @@ class BrowserReconnaissance:
     timeout_ms: int = _DEFAULT_TIMEOUT_MS
     settle_ms: int = _DEFAULT_SETTLE_MS
     ignore_https_errors: bool = False
+    interval_seconds: float = 2.0
+    """Spacing between requests, set by the caller from the engagement's rate limit."""
+
     login: LoginInstruction | None = None
     """Sign in through the page before observing.
 
@@ -72,6 +78,7 @@ class BrowserReconnaissance:
         try:
             request = self._request()
         except Exception as error:  # noqa: BLE001 - a bad request is a reported error
+            _LOGGER.warning("browser reconnaissance refused: %s", error)
             return ReconResult(base_url=self.base_url, errors=(str(error),))
 
         try:
@@ -81,6 +88,12 @@ class BrowserReconnaissance:
             return ReconResult(
                 base_url=self.base_url,
                 errors=(f"{type(error).__name__}: {str(error)[:160]}",),
+                # A visit that failed half-way still put requests on the wire.
+                sent_at=tuple(
+                    sent.sent_at or moment for sent in error.observed_requests
+                )
+                if isinstance(error, BrowserVisitError)
+                else (),
             )
 
         observed = result.api_requests
@@ -93,8 +106,18 @@ class BrowserReconnaissance:
                 f"{len(distinct)} out-of-scope request(s) blocked, first: {distinct[0][:120]}"
             )
 
+        if result.blocked_websockets:
+            errors.append(
+                f"{len(result.blocked_websockets)} WebSocket connection(s) refused; "
+                "the browser opens none"
+            )
+        if result.pacing_exhausted:
+            errors.append("visit cut short: the request rate left no time to finish it")
+        for message in errors:
+            _LOGGER.warning("browser reconnaissance: %s", message)
+
         return ReconResult(
-            base_url=result.final_url or self.base_url,
+            base_url=self._landed_on(result),
             classifications=classify_all(inventory(observed)),
             errors=tuple(errors),
             sent_at=tuple(
@@ -102,21 +125,26 @@ class BrowserReconnaissance:
             ),
         )
 
+    def _landed_on(self, result: BrowserRunResult) -> str:
+        """Return where the visit ended, unless that is no address of the target's.
+
+        A page that sends itself somewhere refused ends on the browser's own error page.
+        """
+        try:
+            decision = evaluate_scope(result.final_url, self.scope, at=datetime.now(UTC))
+        except DomainValidationError:
+            return self.base_url
+        return result.final_url if decision.allowed else self.base_url
+
     def _request(self) -> BrowserRunRequest:
-        parsed = normalize_target(self.base_url)
-        hosts = set(self.scope.allowed_hostnames)
-        # A scope written as a CIDR names no hostnames. The target's own host is
-        # already inside it — the engagement definition is what allowed this URL — so
-        # taking it here widens nothing.
-        hosts.add(parsed.host)
         return BrowserRunRequest(
             target=self.base_url,
-            allowed_hosts=frozenset(hosts),
-            allowed_ports=frozenset(self.scope.allowed_ports or (443,)),
+            scope=self.scope,
             login=self.login,
             timeout_ms=self.timeout_ms,
             settle_ms=self.settle_ms,
             ignore_https_errors=self.ignore_https_errors,
+            interval_seconds=self.interval_seconds,
         )
 
 

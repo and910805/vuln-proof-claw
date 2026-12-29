@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from vuln_proof_claw.cli.app import _probing_roles, _sweep_rate
+from vuln_proof_claw.cli.app import _probing_roles, _reconnaissance, _sweep_rate
 from vuln_proof_claw.config.identities import (
     IdentityDefinitionError,
     inspect_credentials,
     parse_identity_bundle,
 )
 from vuln_proof_claw.domain.autonomous import MissionBudget
+from vuln_proof_claw.policy.scope import EngagementScope
 
 ANONYMOUS_ONLY = """
 base_url: https://target.example.com
@@ -171,3 +172,19 @@ def test_a_bundle_without_credentials_probes_anonymously() -> None:
 def test_a_bundle_with_no_usable_baseline_is_refused() -> None:
     with pytest.raises(IdentityDefinitionError, match="'user' or 'anonymous'"):
         _probing_roles(parse_identity_bundle(NO_USABLE_ROLE))
+
+
+@pytest.mark.parametrize("use_browser", [False, True])
+def test_discovery_is_paced_by_the_engagement_limit(use_browser: bool) -> None:
+    """Ten a minute is the default limit; a fixed two-second gap sends thirty."""
+    recon = _reconnaissance(
+        "https://target.example.com/",
+        scope=EngagementScope.create(allowed_hostnames=("target.example.com",)),
+        tls=None,
+        origins=frozenset(),
+        session_headers=None,
+        use_browser=use_browser,
+        rate=10,
+    )
+
+    assert getattr(recon, "interval_seconds", None) == 6.0
