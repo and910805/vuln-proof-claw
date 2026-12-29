@@ -32,7 +32,11 @@ RUN groupadd --gid 10002 worker \
 WORKDIR /work
 COPY --from=builder /opt/venv /opt/venv
 
-RUN mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}" \
+# Playwright's bundled Node.js links against libatomic, which the slim base image omits.
+# It must be present before "playwright install" can run, --with-deps included.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}" \
     && python -m playwright install --with-deps chromium \
     && apt-get update \
     && apt-get upgrade -y \
