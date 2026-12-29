@@ -27,6 +27,7 @@ class FakeSession:
 
     def __init__(self) -> None:
         self.verdicts: dict[str, str] = {}
+        self.cancelled: set[str] = set()
         self._answered = asyncio.Condition()
         self._listener: Callable[[dict[str, Any]], None] | None = None
 
@@ -38,6 +39,8 @@ class FakeSession:
             async with self._answered:
                 self.verdicts[params["requestId"]] = method
                 self._answered.notify_all()
+            if params["requestId"] in self.cancelled:
+                raise RuntimeError("Protocol error: Invalid InterceptionId.")
 
     def pause(self, url: str, *, method: str = "GET", **headers: str) -> None:
         assert self._listener is not None
@@ -116,6 +119,18 @@ async def test_a_preflight_is_charged_but_is_not_surface() -> None:
     await session.settled(1)
 
     assert [item.resource_type for item in gate.observed] == ["preflight"]
+
+
+async def test_a_request_the_page_gave_up_while_held_is_not_charged() -> None:
+    gate, session = await opened()
+    session.cancelled.add(f"{BASE}gone")
+
+    session.pause(f"{BASE}gone")
+    session.pause(f"{BASE}sent")
+    await session.settled(2)
+    await asyncio.sleep(0)
+
+    assert [item.url for item in gate.observed] == [f"{BASE}sent"]
 
 
 async def test_requests_leave_no_faster_than_the_interval() -> None:

@@ -32,7 +32,8 @@
 - `mission run --browser` 現在會以完整的 Engagement Scope 檢查瀏覽器的每個 HTTP(S) Request，包含
   子資源、彈出視窗、Worker 與每一跳導向。先前只比對主機名稱與連接埠，且完全不檢查導向目標與
   WebSocket，因此拒絕主機、拒絕或未列入的路徑、不允許的 Scheme 與過期的授權時間都未生效。
-  WebSocket 連線現在一律拒絕，瀏覽器也會忽略系統 Proxy。
+  WebSocket 連線現在一律拒絕；Speculation Rules 的預先載入會停用，並在每次執行前確認；
+  瀏覽器也會忽略系統 Proxy。
 - 無論是否使用 `--browser`，端點探索現在都遵守 Engagement 的每分鐘請求上限（或更低的 `--rate`），
   不再是固定間隔兩秒或完全不限速。
 - 被動 HTTP Finding 與 OpenAPI 後續探測，現在會使用重新建構、通過完整性檢查的持久化擷取，

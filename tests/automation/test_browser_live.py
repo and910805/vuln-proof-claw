@@ -18,12 +18,18 @@ import pytest
 from pydantic import SecretStr
 
 from vuln_proof_claw.agent.browserrecon import BrowserReconnaissance
+from vuln_proof_claw.automation import browser
 from vuln_proof_claw.automation.browser import LoginInstruction
 from vuln_proof_claw.policy.scope import EngagementScope
 
 playwright_api = pytest.importorskip("playwright.async_api")
 
 PAGE = """<title>t</title>
+<script type=speculationrules>{
+  "prefetch": [{"source": "list", "eagerness": "immediate",
+    "urls": ["/admin/prefetch", "/app/hop1?prefetch", "http://localhost:PORT/app/prefetch"]}],
+  "prerender": [{"source": "list", "eagerness": "immediate", "urls": ["/admin/prerender"]}]
+}</script>
 <img src=/admin/image><iframe src=/admin/frame></iframe><iframe src=/app/hop1?frame></iframe>
 <script>
 const base = 'http://127.0.0.1:PORT', quiet = () => 0;
@@ -137,6 +143,21 @@ def test_nothing_out_of_scope_reaches_the_server(target: Target) -> None:
     assert all("/admin" not in item.path for item in result.classifications)
     # The ledger and the server agree on how many requests were made.
     assert result.requests_sent == len(target.received)
+
+
+def test_a_browser_that_still_preloads_is_refused(
+    target: Target, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    confined = tuple(
+        item for item in browser._CONFINEMENT_ARGS if not item.startswith("--enable-features")
+    )
+    assert confined != browser._CONFINEMENT_ARGS
+    monkeypatch.setattr(browser, "_CONFINEMENT_ARGS", confined)
+
+    result = BrowserReconnaissance(scope=target.scope(), base_url=target.url("/app/")).discover()
+
+    assert "preloads pages" in result.errors[0]
+    assert target.received == []
 
 
 def test_signing_in_through_the_page_still_works(target: Target) -> None:

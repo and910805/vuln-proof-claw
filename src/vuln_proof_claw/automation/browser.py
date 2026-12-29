@@ -46,6 +46,16 @@ _CONFINEMENT_ARGS: Final = (
     "--proxy-server=http=direct://;https=direct://;socks=socks5://127.0.0.1:9",
     "--proxy-bypass-list=<-loopback>",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    # Speculation rules prefetch and prerender without passing through interception, and
+    # no supported switch turns them off. This one leaves their queue no room to start.
+    "--enable-features=PrefetchSchedulerTesting:"
+    "kPrefetchSchedulerTestingActiveSetSizeLimitForBase/0/"
+    "kPrefetchSchedulerTestingActiveSetSizeLimitForBurst/0",
+)
+_PRELOAD_CHECK_SECONDS: Final = 1.0
+_PRELOAD_CHECK_PAGE: Final = (
+    '<script type="speculationrules">{"prefetch": [{"source": "list", '
+    '"eagerness": "immediate", "urls": ["/preloaded"]}]}</script>'
 )
 #: WebTransport speaks QUIC, which is neither intercepted nor proxied, and has no switch.
 _REMOVE_WEBTRANSPORT: Final = "delete globalThis.WebTransport"
@@ -155,7 +165,8 @@ class BrowserRunRequest:
     """How long requests may be held back, in total, before the visit is cut short.
 
     A page that polls would otherwise be paced for ever. Once this is spent nothing
-    further leaves the browser, and what was observed until then is the result.
+    further leaves the browser, and what was observed until then is the result, unless
+    it was spent before signing in could finish: that visit fails.
     """
 
     def __post_init__(self) -> None:
@@ -317,16 +328,24 @@ class _RequestGate:
     async def _answer(self, event: dict[str, Any]) -> None:
         outgoing = event["request"]
         allowed = urlsplit(outgoing["url"]).scheme in {"about", "blob", "data"}
+        observation = None
         if not allowed and await self._admit(outgoing["url"]):
             allowed = True
-            self.observed.append(_observation(event))
-        # The browser may have gone, or have cancelled the request, in the meantime.
-        with suppress(Exception):
-            if allowed:
+            observation = _observation(event)
+            self.observed.append(observation)
+        if allowed:
+            try:
                 await self._session.send(
                     "Fetch.continueRequest", {"requestId": event["requestId"]}
                 )
-            else:
+            except Exception as error:  # noqa: BLE001 - the browser may have gone
+                # The page gave this request up while it was held, so it never left. Any
+                # other failure is ambiguous, and stays charged.
+                if observation is not None and "Invalid InterceptionId" in str(error):
+                    self.observed = [item for item in self.observed if item is not observation]
+        else:
+            # The browser may have gone, or have cancelled the request, in the meantime.
+            with suppress(Exception):
                 await self._session.send(
                     "Fetch.failRequest",
                     {"requestId": event["requestId"], "errorReason": "BlockedByClient"},
@@ -403,6 +422,45 @@ def _observation(event: dict[str, Any]) -> ObservedRequest:
     )
 
 
+async def _require_no_preloading(browser: Any) -> None:
+    """Refuse a browser that preloads, tried on a page of our own on loopback.
+
+    The switch that stops it is internal to Chromium. A release that dropped it would let
+    a target's speculation rules reach refused addresses with nothing here noticing.
+    """
+    preloaded = asyncio.Event()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with suppress(OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            if (await reader.readuntil(b"\r\n\r\n")).startswith(b"GET /preloaded"):
+                preloaded.set()
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n"
+                b"Content-Length: %d\r\n\r\n" % len(_PRELOAD_CHECK_PAGE)
+                + _PRELOAD_CHECK_PAGE.encode()
+            )
+            await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    context = None
+    try:
+        context = await browser.new_context()
+        page = await context.new_page()
+        await page.goto(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/")
+        with suppress(TimeoutError):
+            await asyncio.wait_for(preloaded.wait(), _PRELOAD_CHECK_SECONDS)
+    finally:
+        if context is not None:
+            await context.close()
+        server.close()
+    if preloaded.is_set():
+        raise RuntimeError(
+            "this Chromium preloads pages outside request interception, so it cannot be "
+            "held to the engagement scope; use another Chromium build"
+        )
+
+
 class IsolatedBrowserRunner:
     """Use a fresh Chromium process/context for exactly one bounded run."""
 
@@ -421,7 +479,8 @@ class IsolatedBrowserRunner:
             )
             context: Any | None = None
             try:
-                # Before any page exists, and fatal if refused: a browser that cannot be
+                await _require_no_preloading(browser)
+                # Before the target is opened, and fatal if refused: a browser that cannot be
                 # held to the scope does not get to make a request.
                 gate = _RequestGate(await browser.new_browser_cdp_session(), request)
                 await gate.open()

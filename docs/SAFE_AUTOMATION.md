@@ -24,7 +24,12 @@ code constructing `BrowserRunRequest` directly should pass `scope`. `allowed_hos
 
 Requests are spaced to the engagement's per-minute limit, so a page with many resources
 takes minutes at a low limit. A visit that would hold requests back for more than four
-minutes in total is cut short and reports what it observed until then.
+minutes in total is cut short and reports what it observed until then. A sign-in that
+cannot finish within that time is reported as a failure instead.
+
+Speculation rules (prefetch and prerender) bypass request interception, so the browser
+starts with them disabled through a Chromium-internal switch. Each run first checks this
+against a loopback page of its own and refuses to continue if the browser still preloads.
 
 WebSocket connections are always refused, in scope or not, because their traffic can be
 neither checked nor paced. HTTP(S) connects directly and ignores any system proxy.

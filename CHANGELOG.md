@@ -34,7 +34,8 @@ Notable changes are documented here. The format follows Keep a Changelog concept
   scope, including subresources, popups, workers, and each redirect hop. Previously only host
   names and ports were compared, and redirect targets and WebSockets were not checked at all,
   so denied hosts, denied or unlisted paths, disallowed schemes, and an expired window were not
-  enforced. WebSocket connections are now refused, and the browser ignores any system proxy.
+  enforced. WebSocket connections are now refused, speculation-rule preloading is disabled and
+  verified before each run, and the browser ignores any system proxy.
 - Endpoint discovery, with or without `--browser`, now follows the engagement's per-minute
   request limit (or a lower `--rate`) instead of a fixed two-second gap or no pacing.
 - Passive HTTP findings and OpenAPI follow-up probes now use a reconstructed, integrity-checked
