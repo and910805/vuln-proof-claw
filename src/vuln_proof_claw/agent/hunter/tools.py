@@ -40,6 +40,13 @@ _REFUSAL_HELP: Final = {
     "login_path_refused": "Logins are done for you. Set 'identity' instead.",
     "credential_change_refused": "Requests that carry or change credentials are never sent. "
     "Record a lead.",
+    "method_override_refused": "A request may not ask to be treated as another method.",
+    "credential_guess_refused": "Only a bearer token may be sent as Authorization. Logins are "
+    "never guessed.",
+    "identity_with_credential_header_refused": "Leave 'identity' empty to send your own Cookie "
+    "or Authorization header.",
+    "browser_got_no_response": "The page did not load. It may be a download.",
+    "browser_visit_failed": "The page did not load in time, or the browser stopped.",
     "graphql_write_refused": "GraphQL mutations are never sent. Queries are allowed.",
     "identity_login_failed": "This account cannot log in, so nothing can be concluded about "
     "what it can or cannot do.",
@@ -73,9 +80,9 @@ def _text(description: str) -> dict[str, Any]:
 HTTP_REQUEST: Final = ToolSpec(
     "http_request",
     "Send one request to the authorised target and store the response as evidence. A POST "
-    "always needs an approval, so use GET where it answers the question. Cookies and custom "
-    "headers cannot be set; name an identity to act as a logged-in account. Redirects are not "
-    "followed. Returns an evidence_id, the status, the headers, and the start of the body.",
+    "always needs an approval, so use GET where it answers the question. Name an identity to "
+    "act as a logged-in account. Redirects are not followed. Returns an "
+    "evidence_id, the status, the headers, and the start of the body.",
     _object(
         method={"type": "string", "enum": ["GET", "HEAD", "POST"]},
         url=_text("Absolute URL, with any query string percent-encoded."),
@@ -86,6 +93,26 @@ HTTP_REQUEST: Final = ToolSpec(
             "description": "Format of the body. 'none' for GET and HEAD.",
         },
         body=_text("The POST body, or an empty string."),
+        headers={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Extra request headers, each as 'Name: value'. Usually empty. Unusual "
+            "headers need an approval. Host, Content-Type and other headers that the transport "
+            "sets are refused, and so are Cookie and Authorization together with an identity.",
+        },
+    ),
+)
+OPEN_PAGE: Final = ToolSpec(
+    "open_page",
+    "Open one page in a real browser, let its script run, and store a report as evidence: "
+    "dialogs that script opened, requests the page made, the console, the visible text, and "
+    "the document afterwards. Use it to find what a script-heavy application calls, and to "
+    "show whether injected script runs. Requests other than GET that the page tries to make "
+    "are held back and listed. Slower than http_request, so use that when script does not "
+    "matter.",
+    _object(
+        url=_text("Absolute URL, with any query string percent-encoded. A #fragment is kept."),
+        identity=_text("Name of a supplied account, or an empty string for no login."),
     ),
 )
 READ_EVIDENCE: Final = ToolSpec(
@@ -93,7 +120,7 @@ READ_EVIDENCE: Final = ToolSpec(
     "Read more of a response already captured in this run, without contacting the target. "
     "Set 'find' to search the body for literal text, or leave it empty to read from 'offset'.",
     _object(
-        evidence_id=_text("An evidence_id returned by http_request."),
+        evidence_id=_text("An evidence_id returned by an earlier request."),
         offset={"type": "integer", "description": "Character position to start from."},
         find=_text("Literal text to search for, or an empty string."),
     ),
@@ -193,11 +220,34 @@ def http_request(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply
             identity=arguments["identity"],
             content_type=_CONTENT_TYPES[arguments["body_type"]],
             body=arguments["body"],
+            headers=_headers(arguments["headers"]),
         )
     except GatewayRefusedError as error:
-        help_text = _REFUSAL_HELP.get(error.code, "")
-        return ToolReply(f"not completed: {error.code}. {help_text}".strip(), is_error=True)
+        return _refused(error)
     return ToolReply(_render(capture))
+
+
+def open_page(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+    try:
+        capture = gateway.open_page(arguments["url"], identity=arguments["identity"])
+    except GatewayRefusedError as error:
+        return _refused(error)
+    return ToolReply(_render(capture))
+
+
+def _refused(error: GatewayRefusedError) -> ToolReply:
+    help_text = _REFUSAL_HELP.get(error.code, "")
+    return ToolReply(f"not completed: {error.code}. {help_text}".strip(), is_error=True)
+
+
+def _headers(lines: list[str]) -> tuple[tuple[str, str], ...]:
+    headers: list[tuple[str, str]] = []
+    for line in lines:
+        name, colon, value = line.partition(":")
+        if not colon or not name.strip() or not value.strip():
+            raise ToolInputError("each header must be written as 'Name: value'")
+        headers.append((name.strip(), value.strip()))
+    return tuple(headers)
 
 
 def read_evidence(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
@@ -238,10 +288,11 @@ def _render(capture: Capture) -> str:
         else ""
     )
     sender = f" as {capture.identity}" if capture.identity else ""
+    opened = "opened in a browser: " if capture.view else ""
     note = f"note: {capture.note}\n" if capture.note else ""
     return (
         f"evidence_id: {capture.evidence_id}\n"
-        f"request: {capture.method} {capture.url}{sender}\n{note}"
+        f"request: {opened}{capture.method} {capture.address}{sender}\n{note}"
         f"<target_response>\nHTTP {capture.status_code}\n{headers}\n\n{preview}\n"
         f"</target_response>{more}"
     )
@@ -251,6 +302,7 @@ __all__ = [
     "FINISH",
     "HTTP_REQUEST",
     "HUNTER_TOOLS",
+    "OPEN_PAGE",
     "READ_EVIDENCE",
     "RECORD_LEAD",
     "REPORT_FINDING",
@@ -259,5 +311,6 @@ __all__ = [
     "ToolInputError",
     "arguments_of",
     "http_request",
+    "open_page",
     "read_evidence",
 ]

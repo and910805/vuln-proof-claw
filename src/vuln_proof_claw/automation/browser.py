@@ -17,9 +17,9 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Awaitable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from importlib import import_module
 from typing import Any, Final
@@ -34,6 +34,8 @@ _MAX_SELECTOR_LENGTH = 256
 _MIN_TIMEOUT_MS = 1_000
 _MAX_TIMEOUT_MS = 60_000
 _POLL_SECONDS: Final = 0.1
+#: How long a settling page may wait for answers. A long poll never gets one.
+_ANSWER_SECONDS: Final = 10.0
 
 #: Chromium flags for the traffic request interception never sees.
 #:
@@ -59,6 +61,9 @@ _PRELOAD_CHECK_PAGE: Final = (
 )
 #: WebTransport speaks QUIC, which is neither intercepted nor proxied, and has no switch.
 _REMOVE_WEBTRANSPORT: Final = "delete globalThis.WebTransport"
+_MAXIMUM_NOTES: Final = 20
+_NOTE_CHARACTERS: Final = 500
+_VISIBLE_TEXT: Final = "document.body ? document.body.innerText : ''"
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +174,21 @@ class BrowserRunRequest:
     it was spent before signing in could finish: that visit fails.
     """
 
+    cookies: tuple[tuple[str, SecretStr], ...] = ()
+    """Cookies of an existing session, set for the target's origin and hidden from script."""
+
+    bearer: SecretStr | None = field(default=None, repr=False)
+    """Token added to requests for the target's origin that carry no authorization."""
+
+    admits: Callable[[str, str], bool] | None = None
+    """Asked for the method and URL of every in-scope request. False holds it back."""
+
+    maximum_requests: int | None = None
+    """Requests after which nothing further leaves the browser."""
+
+    capture_content: bool = False
+    """Return the visible text, the document and the session cookies as well."""
+
     def __post_init__(self) -> None:
         parsed = urlsplit(self.target)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -256,6 +276,21 @@ class BrowserRunResult:
     pacing_exhausted: bool = False
     """The visit was cut short because the request rate left no room to finish it."""
 
+    cut_short: bool = False
+    """The same, or because ``maximum_requests`` was reached."""
+
+    held_requests: tuple[tuple[str, str], ...] = ()
+    """Method and URL of the requests that ``admits`` held back."""
+
+    dialogs: tuple[str, ...] = ()
+    """Message of each alert, confirm or prompt. Only running script can open one."""
+
+    console: tuple[str, ...] = ()
+    text: str = ""
+    html: str = ""
+    cookies: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+    """Cookies of the target's origin when the visit ended. Credentials: never store them."""
+
     @property
     def api_requests(self) -> tuple[ObservedRequest, ...]:
         """The observed requests that look like calls rather than page furniture."""
@@ -303,18 +338,37 @@ class _RequestGate:
         self._scope = request.enforced_scope
         self._interval = request.interval_seconds
         self._pacing_left = request.maximum_pacing_seconds
+        self._admits = request.admits
+        self._left = request.maximum_requests
+        self._bearer = request.bearer
+        self._origin = _origin(request.target)
         self._turn = asyncio.Lock()
         self._next_at = 0.0
         self._waiting = 0
+        self._unanswered: set[Any] = set()
         self._closed = False
         self._tasks: set[asyncio.Task[None]] = set()
         self.pacing_exhausted = False
+        self.requests_exhausted = False
         self.blocked: list[str] = []
+        self.held: list[tuple[str, str]] = []
         self.observed: list[ObservedRequest] = []
 
     async def open(self) -> None:
         self._session.on("Fetch.requestPaused", self._on_paused)
         await self._session.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
+
+    def watch(self, context: Any) -> None:
+        """Keep track of the requests that have not been answered yet."""
+        context.on("request", self._asked)
+        context.on("requestfinished", self._answered)
+        context.on("requestfailed", self._answered)
+
+    def _asked(self, request: Any) -> None:
+        self._unanswered.add(request)
+
+    def _answered(self, request: Any) -> None:
+        self._unanswered.discard(request)
 
     def close(self) -> None:
         """Let nothing further out."""
@@ -329,14 +383,15 @@ class _RequestGate:
         outgoing = event["request"]
         allowed = urlsplit(outgoing["url"]).scheme in {"about", "blob", "data"}
         observation = None
-        if not allowed and await self._admit(outgoing["url"]):
+        if not allowed and await self._admit(outgoing["method"], outgoing["url"]):
             allowed = True
             observation = _observation(event)
             self.observed.append(observation)
         if allowed:
             try:
                 await self._session.send(
-                    "Fetch.continueRequest", {"requestId": event["requestId"]}
+                    "Fetch.continueRequest",
+                    {"requestId": event["requestId"], **self._authorized(outgoing)},
                 )
             except Exception as error:  # noqa: BLE001 - the browser may have gone
                 # The page gave this request up while it was held, so it never left. Any
@@ -351,8 +406,23 @@ class _RequestGate:
                     {"requestId": event["requestId"], "errorReason": "BlockedByClient"},
                 )
 
-    async def _admit(self, url: str) -> bool:
+    def _authorized(self, outgoing: dict[str, Any]) -> dict[str, Any]:
+        """Add the session's token, to its own origin only and never over the page's own."""
+        headers = dict(outgoing.get("headers", {}))
+        if (
+            self._bearer is None
+            or _origin(outgoing["url"]) != self._origin
+            or "authorization" in {name.lower() for name in headers}
+        ):
+            return {}
+        headers["Authorization"] = f"Bearer {self._bearer.get_secret_value()}"
+        return {"headers": [{"name": name, "value": value} for name, value in headers.items()]}
+
+    async def _admit(self, method: str, url: str) -> bool:
         if not self._in_scope(url):
+            return False
+        if self._admits is not None and not self._admits(method, url):
+            self.held.append((method, url))
             return False
         self._waiting += 1
         try:
@@ -361,8 +431,13 @@ class _RequestGate:
                 if delay > self._pacing_left:
                     self.pacing_exhausted = True
                     self.close()
+                if self._left == 0:
+                    self.requests_exhausted = True
+                    self.close()
                 if self._closed:
                     return False
+                if self._left is not None:
+                    self._left -= 1
                 if delay > 0:
                     self._pacing_left -= delay
                     await asyncio.sleep(delay)
@@ -400,12 +475,29 @@ class _RequestGate:
                 raise TimeoutError(f"browser step exceeded {timeout_ms} ms")
 
     async def settle(self, settle_ms: int) -> None:
-        """Wait until the application has had ``settle_ms`` with nothing held back."""
+        """Wait until the application has had ``settle_ms`` with nothing held or unanswered.
+
+        Without the second condition, a slow answer is missing from what was observed and
+        the page looks as if it never had one.
+        """
         quiet = 0.0
+        patience = _ANSWER_SECONDS
         while quiet < settle_ms / 1_000:
             nap = min(_POLL_SECONDS, settle_ms / 1_000 - quiet)
             await asyncio.sleep(nap)
-            quiet = 0.0 if self._waiting else quiet + nap
+            if self._waiting:
+                quiet = 0.0
+            elif self._unanswered and patience > 0:
+                patience -= nap
+                quiet = 0.0
+            else:
+                quiet += nap
+
+
+def _origin(url: str) -> tuple[str, str | None, int | None]:
+    parsed = urlsplit(url)
+    default = {"http": 80, "https": 443}.get(parsed.scheme)
+    return (parsed.scheme, parsed.hostname, parsed.port or default)
 
 
 def _observation(event: dict[str, Any]) -> ObservedRequest:
@@ -461,6 +553,41 @@ async def _require_no_preloading(browser: Any) -> None:
         )
 
 
+class _PageNotes:
+    """What script on the page did that leaves no trace in the document."""
+
+    def __init__(self) -> None:
+        self.dialogs: list[str] = []
+        self.console: list[str] = []
+
+    async def dialog(self, dialog: Any) -> None:
+        # A page load that is interrupted by leaving it is not script speaking.
+        if dialog.type != "beforeunload" and len(self.dialogs) < _MAXIMUM_NOTES:
+            self.dialogs.append(dialog.message[:_NOTE_CHARACTERS])
+        with suppress(Exception):
+            await dialog.dismiss()
+
+    def message(self, message: Any) -> None:
+        self._note(f"{message.type}: {message.text}")
+
+    def error(self, error: Any) -> None:
+        self._note(f"uncaught: {error.error}")
+
+    def _note(self, text: str) -> None:
+        if len(self.console) < _MAXIMUM_NOTES:
+            self.console.append(text[:_NOTE_CHARACTERS])
+
+
+async def _content(page: Any, context: Any, target: str) -> dict[str, Any]:
+    return {
+        "text": await page.evaluate(_VISIBLE_TEXT),
+        "html": await page.content(),
+        "cookies": tuple(
+            (item["name"], item["value"]) for item in await context.cookies(target)
+        ),
+    }
+
+
 class IsolatedBrowserRunner:
     """Use a fresh Chromium process/context for exactly one bounded run."""
 
@@ -493,6 +620,23 @@ class IsolatedBrowserRunner:
                 # seconds a request spends waiting for its turn.
                 context.set_default_timeout(0)
                 await context.add_init_script(_REMOVE_WEBTRANSPORT)
+                if request.cookies:
+                    await context.add_cookies(
+                        [
+                            {
+                                "name": name,
+                                "value": value.get_secret_value(),
+                                "url": request.target,
+                                "httpOnly": True,
+                            }
+                            for name, value in request.cookies
+                        ]
+                    )
+                gate.watch(context)
+                notes = _PageNotes()
+                context.on("dialog", notes.dialog)
+                context.on("console", notes.message)
+                context.on("weberror", notes.error)
                 sockets: list[str] = []
 
                 async def refuse_socket(socket: Any) -> None:
@@ -501,7 +645,16 @@ class IsolatedBrowserRunner:
 
                 await context.route_web_socket(re.compile(""), refuse_socket)
                 try:
-                    return await self._visit(await context.new_page(), request, gate, sockets)
+                    page = await context.new_page()
+                    result = await self._visit(page, request, gate, sockets)
+                    if request.capture_content:
+                        found = await gate.patiently(
+                            _content(page, context, request.target), timeout_ms=request.timeout_ms
+                        )
+                        result = replace(result, **found)
+                    return replace(
+                        result, dialogs=tuple(notes.dialogs), console=tuple(notes.console)
+                    )
                 except Exception as error:
                     raise BrowserVisitError(
                         f"{type(error).__name__}: {error}", tuple(gate.observed)
@@ -557,4 +710,6 @@ class IsolatedBrowserRunner:
             observed_requests=tuple(gate.observed),
             blocked_websockets=tuple(sockets),
             pacing_exhausted=gate.pacing_exhausted,
+            cut_short=gate.pacing_exhausted or gate.requests_exhausted,
+            held_requests=tuple(gate.held),
         )

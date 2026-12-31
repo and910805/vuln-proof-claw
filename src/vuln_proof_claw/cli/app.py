@@ -9,6 +9,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from threading import Event
 from typing import Annotated
@@ -40,6 +41,7 @@ from vuln_proof_claw.agent.hunter import (
     ModelCallError,
 )
 from vuln_proof_claw.agent.hunter.identities import HuntIdentities, IdentityTransport
+from vuln_proof_claw.agent.hunter.pages import PageBrowser
 from vuln_proof_claw.agent.planner import DeterministicPlanner
 from vuln_proof_claw.agent.recon import SpaReconnaissance
 from vuln_proof_claw.agent.runner import MissionRunner, RunnerConfig
@@ -783,6 +785,13 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
             help="Let the provider answer with another model when the chosen one declines.",
         ),
     ] = True,
+    browser: Annotated[
+        bool,
+        typer.Option(
+            "--browser",
+            help="Let the model open pages in a browser. Needs vuln-proof-claw[browser].",
+        ),
+    ] = False,
     insecure_tls: Annotated[
         bool,
         typer.Option("--insecure-tls", help="Do not verify the target's TLS certificate."),
@@ -803,6 +812,9 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
     )
     if insecure_tls:
         typer.echo("[warning] TLS certificate verification is disabled", err=True)
+    if browser and find_spec("playwright") is None:
+        typer.echo("hunt not started: install vuln-proof-claw[browser] for --browser", err=True)
+        raise typer.Exit(code=1)
     engine = create_engine_from_settings(settings)
     try:
         with create_session_factory(engine)() as session:
@@ -829,6 +841,7 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
                     else None
                 ),
                 identities=accounts,
+                browser=PageBrowser(ignore_https_errors=insecure_tls) if browser else None,
                 progress=lambda message: typer.echo(message, err=True),
             ).run()
     except (

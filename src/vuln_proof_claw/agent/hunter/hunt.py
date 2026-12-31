@@ -41,6 +41,7 @@ from vuln_proof_claw.agent.hunter.llm import (
     priced_usage,
 )
 from vuln_proof_claw.agent.hunter.loop import LoopResult, Outcome, ToolReply, run_loop
+from vuln_proof_claw.agent.hunter.pages import PageBrowser
 from vuln_proof_claw.agent.leads import dedupe_key
 from vuln_proof_claw.audit import record_audit_event
 from vuln_proof_claw.domain.autonomous import Lead, Mission
@@ -102,7 +103,11 @@ examined or you can say why it was not.
 What counts
 - Report only what a response demonstrates. An unusual status code, a version number, or a \
 missing header alone is not a vulnerability with impact.
-- Input that merely appears in a response is not an injection. Show that it was interpreted.
+- Input that merely appears in a response is not an injection. Show that it was interpreted. \
+If you have a browser, open the page with script that raises a dialog with your own marker, and \
+quote the whole line that reports the dialog.
+- A cached response is shared with other users. When testing whether a header can poison a \
+cache, add a query parameter of your own so that only your copy is affected.
 - A single-page application often answers 200 with the same page for any path. Compare with \
 a path that cannot exist before reporting an exposed file.
 - Read as little personal data as is needed to prove the point.
@@ -118,6 +123,8 @@ enforced by the tools.
 
 Rules
 - Send your own requests. The claimant's responses are not available to you and do not count.
+- If the claim was shown in a browser, open the page yourself. A payload that appears in the \
+document but opened no dialog did not run.
 - Judge the claim at the endpoint it names, with the parameter it names. If the same \
 weakness exists only somewhere else, this claim is refuted.
 - Use the account the claim names. For an access control claim, also check whether the data \
@@ -178,8 +185,10 @@ class Claim:
             "title": self.finding.title,
             "severity": self.finding.severity.value,
             "method": self.proof.payload.method,
-            "url": self.proof.payload.url,
+            "url": self.proof.payload.address,
             "identity": self.proof.payload.identity,
+            "view": self.proof.payload.view,
+            "header_names": [name for name, _value in self.proof.payload.request_headers],
             "status": self.finding.status.value,
             "verdict": None if self.verdict is None else self.verdict.value,
             "verifier_statement": self.reason,
@@ -340,8 +349,12 @@ class _Meter:
 
 def _described(capture: Capture) -> str:
     """Return a request so that someone else can send the same one."""
-    text = f"{capture.method} {capture.url} sent as {capture.identity or 'no login'}"
-    return f"{text}\nIts body: {capture.request_body}" if capture.method == "POST" else text
+    how = "opened in a browser" if capture.view else "sent"
+    lines = [f"{capture.method} {capture.address} {how} as {capture.identity or 'no login'}"]
+    lines += [f"With header {name}: {value}" for name, value in capture.request_headers]
+    if capture.method == "POST":
+        lines.append(f"Its body: {capture.request_body}")
+    return "\n".join(lines)
 
 
 class Hunt:
@@ -357,6 +370,7 @@ class Hunt:
         *,
         verifier_model: ModelClient | None = None,
         identities: HuntIdentities | None = None,
+        browser: PageBrowser | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], None] = time.sleep,
         progress: Callable[[str], None] = lambda _message: None,
@@ -368,6 +382,7 @@ class Hunt:
         self._verifier_model = verifier_model or model
         self._config = config
         self._identities = identities
+        self._browser = browser
         self._clock = clock
         self._sleep = sleep
         self._progress = progress
@@ -388,6 +403,7 @@ class Hunt:
                 "model": self._model.model,
                 "verifier_model": self._verifier_model.model,
                 "preset_id": self._config.preset_id,
+                "browser": self._browser is not None,
                 "identities": [] if self._identities is None else list(self._identities.names),
             },
         )
@@ -455,6 +471,7 @@ class Hunt:
             role=role,
             preset_id=self._config.preset_id,
             identities=self._identities,
+            browser=self._browser,
             clock=self._clock,
             sleep=self._sleep,
         )
@@ -472,6 +489,8 @@ class Hunt:
         share: float,
         max_turns: int,
     ) -> LoopResult:
+        if self._browser is not None:
+            offered = (offered[0], tools.OPEN_PAGE, *offered[1:])
         specs = {spec.name: spec for spec in offered}
 
         def handle(call: ToolCall) -> ToolReply:
@@ -480,8 +499,9 @@ class Hunt:
                 return ToolReply("no such tool", is_error=True)
             self._record_tool_use(mission)
             try:
-                if spec is tools.HTTP_REQUEST:
-                    reply = tools.http_request(gateway, tools.arguments_of(call, spec))
+                if spec is tools.HTTP_REQUEST or spec is tools.OPEN_PAGE:
+                    send = tools.open_page if spec is tools.OPEN_PAGE else tools.http_request
+                    reply = send(gateway, tools.arguments_of(call, spec))
                     self._progress(reply.text.split("\n<target_response>", 1)[0])
                     return reply
                 if spec is tools.READ_EVIDENCE:
@@ -685,6 +705,8 @@ class Hunt:
                 )
             if (payload.method == "POST") != (claim.proof.payload.method == "POST"):
                 raise ClaimRejectedError("use the same method as the claimed request")
+            if claim.proof.payload.view and not payload.view:
+                raise ClaimRejectedError("the claim was shown in a browser; use open_page")
             evidence = (payload.evidence_id,)
         if verdict is Verdict.CONFIRMED:
             proof = check_proof(

@@ -14,6 +14,8 @@ from datetime import datetime
 from typing import Final
 from urllib.parse import quote, urljoin, urlsplit
 
+from pydantic import SecretStr
+
 from vuln_proof_claw.agent.authsession import (
     AuthenticationError,
     IdentitySessions,
@@ -32,6 +34,8 @@ from vuln_proof_claw.execution.pinned_http import PinnedHttpTransport
 from vuln_proof_claw.policy.scope import EngagementScope, normalize_target
 
 SESSION_MASK: Final = "[session secret]"
+#: Header of a page report that says where the browser ended up.
+LANDED_ON: Final = "landed-on"
 #: A shorter value would also match unrelated text and damage the evidence.
 _MINIMUM_SECRET_LENGTH: Final = 6
 #: Every login is a real login on the target. Past this many, something is wrong.
@@ -48,7 +52,7 @@ class IdentityLoginError(Exception):
     """The identity could not log in, so nothing can be concluded from its requests."""
 
 
-def _origin(url: str) -> tuple[str, str, int]:
+def origin_of(url: str) -> tuple[str, str, int]:
     target = normalize_target(url)
     return (target.scheme, target.host, target.port)
 
@@ -66,7 +70,7 @@ class HuntIdentities:
     ) -> None:
         self._bundle = bundle
         self._login = bundle.login
-        self.origin = _origin(bundle.base_url)
+        self.origin = origin_of(bundle.base_url)
         self.base_url = bundle.base_url
         self.sessions = IdentitySessions(
             transport=PinnedAuthTransport(
@@ -102,7 +106,7 @@ class HuntIdentities:
     def is_login_path(self, target: str) -> bool:
         return (
             self._login is not None
-            and _origin(target) == self.origin
+            and origin_of(target) == self.origin
             and urlsplit(target).path.rstrip("/").lower() == self._login.path.rstrip("/").lower()
         )
 
@@ -135,13 +139,29 @@ class HuntIdentities:
             return False
         if status == _UNAUTHENTICATED:
             return True
-        if status not in _REDIRECTS or self._login is None:
+        given = dict(headers)
+        landed = given.get("location", "") if status in _REDIRECTS else given.get(LANDED_ON)
+        if self._login is None or landed is None or self.is_login_path(target):
             return False
-        location = urlsplit(urljoin(target, dict(headers).get("location", ""))).path
+        location = urlsplit(urljoin(target, landed)).path
         return location.rstrip("/") in {
             self._login.path.rstrip("/"),
             self._login.token_path.rstrip("/"),
         }
+
+    def browser_session(
+        self, name: str
+    ) -> tuple[tuple[tuple[str, SecretStr], ...], SecretStr | None]:
+        """Return the cookies and the token to load into a browser."""
+        cookies: list[tuple[str, SecretStr]] = []
+        bearer: SecretStr | None = None
+        for header, value in self.sessions.cookie_header(name):
+            if header == "cookie":
+                pairs = (pair.partition("=") for pair in value.split("; "))
+                cookies += [(key, SecretStr(text)) for key, _, text in pairs]
+            else:
+                bearer = SecretStr(value.removeprefix("Bearer "))
+        return tuple(cookies), bearer
 
     def confirm_denial(self, name: str, target: str, status: int) -> None:
         """Remember that a fresh session is refused here too, so it is not renewed again."""
@@ -166,7 +186,9 @@ class IdentityTransport(PinnedHttpTransport):
     def send(
         self, request: HttpCaptureRequest, limits: HttpCaptureLimits
     ) -> HttpCaptureResponse:
-        headers = request.headers
+        if request.view:
+            raise CaptureTransportError("transport_does_not_open_pages")
+        headers = (*request.headers, *request.extra_headers)
         if request.method == "POST":
             headers = (*headers, ("content-type", request.content_type))
         if self._identities is None:
@@ -178,7 +200,7 @@ class IdentityTransport(PinnedHttpTransport):
         if request.identity:
             # A session belongs to the application it was issued by. Scope may allow
             # other hosts, and none of them should be handed this account.
-            if _origin(request.target) != self._identities.origin:
+            if origin_of(request.target) != self._identities.origin:
                 raise CaptureTransportError("identity_not_for_this_origin")
             session = sessions.cookie_header(request.identity)
             if not session:
@@ -189,10 +211,10 @@ class IdentityTransport(PinnedHttpTransport):
         if request.identity:
             sessions.keep_current(request.identity, response.headers)
         secrets = sorted({*before, *sessions.secrets()}, key=len, reverse=True)
-        return _masked(response, secrets, issued_to_identity=bool(request.identity))
+        return mask_secrets(response, secrets, issued_to_identity=bool(request.identity))
 
 
-def _masked(
+def mask_secrets(
     response: HttpCaptureResponse, secrets: list[str], *, issued_to_identity: bool
 ) -> HttpCaptureResponse:
     body = response.body
@@ -217,4 +239,12 @@ def _masked(
     return replace(response, body=body, headers=headers)
 
 
-__all__ = ["SESSION_MASK", "HuntIdentities", "IdentityLoginError", "IdentityTransport"]
+__all__ = [
+    "LANDED_ON",
+    "SESSION_MASK",
+    "HuntIdentities",
+    "IdentityLoginError",
+    "IdentityTransport",
+    "mask_secrets",
+    "origin_of",
+]

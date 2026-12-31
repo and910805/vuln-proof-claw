@@ -43,7 +43,8 @@ class Proof:
     @property
     def quote_is_echo(self) -> bool:
         """Return whether the quote is only the request's own input coming back."""
-        sent = (self.payload.url, self.payload.request_body)
+        headers = [value for _name, value in self.payload.request_headers]
+        sent = (self.payload.url, self.payload.fragment, self.payload.request_body, *headers)
         return any(self.quote in text or self.quote in unquote_plus(text) for text in sent)
 
 
@@ -65,7 +66,7 @@ def comparable(first: Capture, second: Capture) -> bool:
     looser would let any two different pages count as a comparison. The two may be sent as
     different accounts, which is what an access control comparison is.
     """
-    if (first.method == "POST") != (second.method == "POST"):
+    if (first.method == "POST") != (second.method == "POST") or first.view != second.view:
         return False
     left, right = urlsplit(first.target), urlsplit(second.target)
     if (left.scheme, left.netloc) != (right.scheme, right.netloc):
@@ -116,7 +117,8 @@ def check_proof(
     if not comparable(payload, control):
         raise ClaimRejectedError(
             "payload and control are not comparable: use the same endpoint and method, "
-            "changing only the query, the body, the account, or one path segment"
+            "changing only the query, the body, the headers, the account, or one path segment, "
+            "and open both in the browser or neither"
         )
     if quote in provable_text(control):
         raise ClaimRejectedError(

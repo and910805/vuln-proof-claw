@@ -1,7 +1,8 @@
 """Fail-closed orchestration for structured HTTP evidence capture.
 
 A plain capture is a GET or HEAD without a session and is recorded as ``http-v1``. A
-request with a body, or sent as a named identity, is recorded as ``http-v2``. Only a
+request with a body or extra headers, sent as a named identity, or opened in a browser
+is recorded as ``http-v2``. Only a
 transport built for the second kind will send it; the others refuse it.
 """
 
@@ -39,6 +40,16 @@ BODY_CONTENT_TYPES = frozenset({"application/json", "application/x-www-form-urle
 MAX_REQUEST_BODY_BYTES = 16 * 1024
 _IDENTITY_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 _ALLOWED_REQUEST_HEADERS = frozenset({"accept", "user-agent"})
+_HEADER_NAME = re.compile(r"[a-z0-9!#$%&'*+.^_`|~-]{1,64}")
+_HEADER_VALUE = re.compile(r"[\x20-\x7e]{1,4096}")
+#: These decide where a request goes and where it ends, which is the transport's business.
+TRANSPORT_HEADERS = frozenset(
+    {"host", "connection", "content-length", "content-type", "expect", "keep-alive", "te"}
+    | {"trailer", "transfer-encoding", "upgrade", "http2-settings", "proxy-connection"}
+    | {"proxy-authorization"}
+)
+_MAX_EXTRA_HEADERS = 10
+_FRAGMENT = re.compile(r"[\x21-\x7e]{0,4096}")
 _MAX_HEADER_COUNT = 100
 _MAX_HEADER_BYTES = 64 * 1024
 _MAX_TIMEOUT_SECONDS = 60
@@ -78,6 +89,15 @@ class HttpCaptureRequest:
     identity: str = ""
     """Name of the account it is sent as. Never a credential: the transport adds that."""
 
+    extra_headers: tuple[tuple[str, str], ...] = ()
+    """Headers added for this one request. Recorded in full, so never the account's own."""
+
+    view: Literal["", "browser"] = ""
+    """``browser`` when the page is opened and its script runs, instead of only fetched."""
+
+    fragment: str = ""
+    """The part after ``#``. Only a browser has a use for it."""
+
     def __post_init__(self) -> None:
         """Split the query from the target.
 
@@ -98,6 +118,11 @@ class HttpCaptureRequest:
             raise DomainValidationError("only a POST may carry a body")
         if self.identity and _IDENTITY_NAME.fullmatch(self.identity) is None:
             raise DomainValidationError("identity name is invalid")
+        if self.view and (method != "GET" or self.extra_headers):
+            raise DomainValidationError("a page is opened with a plain GET")
+        if self.fragment and (not self.view or _FRAGMENT.fullmatch(self.fragment) is None):
+            raise DomainValidationError("fragment is invalid")
+        object.__setattr__(self, "extra_headers", _checked_extra_headers(self.extra_headers))
         inline = urlsplit(self.target).query
         if inline and self.query:
             raise DomainValidationError("query supplied both inline and explicitly")
@@ -109,13 +134,19 @@ class HttpCaptureRequest:
         object.__setattr__(self, "query", normalize_query(inline or self.query))
 
     @property
-    def extension(self) -> dict[str, str]:
+    def extension(self) -> dict[str, object]:
         """Return what makes this more than a plain read, or nothing."""
-        fields: dict[str, str] = {}
+        fields: dict[str, object] = {}
         if self.method == "POST":
             fields |= {"body": self.body, "content_type": self.content_type}
         if self.identity:
             fields["identity"] = self.identity
+        if self.extra_headers:
+            fields["extra_headers"] = [list(item) for item in self.extra_headers]
+        if self.view:
+            fields["view"] = self.view
+        if self.fragment:
+            fields["fragment"] = self.fragment
         return fields
 
     def as_recorded(self) -> dict[str, object]:
@@ -203,6 +234,25 @@ class HttpCaptureResult:
             raise DomainValidationError("failed capture requires an error code")
         if self.action_state is not ActionState.SUCCEEDED and self.response is not None:
             raise DomainValidationError("failed capture must not expose a response")
+
+
+def _checked_extra_headers(
+    headers: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    """Return the headers lower-cased and sorted, or refuse what could split a request."""
+    if len(headers) > _MAX_EXTRA_HEADERS:
+        raise DomainValidationError("too many request headers")
+    checked: dict[str, str] = {}
+    for raw_name, raw_value in headers:
+        name, value = raw_name.strip().lower(), raw_value.strip()
+        if _HEADER_NAME.fullmatch(name) is None or _HEADER_VALUE.fullmatch(value) is None:
+            raise DomainValidationError("request header is not plain text")
+        if name in TRANSPORT_HEADERS:
+            raise DomainValidationError(f"request header is not allowed: {name}")
+        if name in checked:
+            raise DomainValidationError(f"duplicate HTTP header: {name}")
+        checked[name] = value
+    return tuple(sorted(checked.items()))
 
 
 def _normalize_headers(
@@ -322,7 +372,10 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
         request_data = _capture_object(
             root["request"],
             required=frozenset({"headers", "method", "target"}),
-            optional=frozenset({"query", "body", "content_type", "identity"}),
+            optional=frozenset(
+                {"query", "body", "content_type", "identity"}
+                | {"extra_headers", "view", "fragment"}
+            ),
         )
         response_data = _capture_object(
             root["response"],
@@ -336,6 +389,8 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
         request_body = request_data.get("body", "")
         content_type = request_data.get("content_type", "")
         identity = request_data.get("identity", "")
+        view = request_data.get("view", "")
+        fragment = request_data.get("fragment", "")
         final_target = response_data["final_target"]
         status_code = response_data["status_code"]
         encoded_body = response_data["body_base64"]
@@ -348,6 +403,8 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
             or not isinstance(request_body, str)
             or not isinstance(content_type, str)
             or not isinstance(identity, str)
+            or view not in {"", "browser"}
+            or not isinstance(fragment, str)
             or not isinstance(final_target, str)
             or not isinstance(status_code, int)
             or isinstance(status_code, bool)
@@ -364,6 +421,9 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
             body=request_body,
             content_type=content_type,
             identity=identity,
+            extra_headers=_capture_headers(request_data.get("extra_headers", [])),
+            view=view,
+            fragment=fragment,
         )
         body = base64.b64decode(encoded_body, validate=True)
         if len(body) > _MAX_RESPONSE_BYTES or hashlib.sha256(body).hexdigest() != body_sha256:
@@ -452,7 +512,10 @@ class HttpCaptureCoordinator:
             captured_at=timestamp,
             duration_ms=response.duration_ms,
             worker_image=self._transport.identity,
-            environment={"redirects": "disabled", "transport": "injected"},
+            environment={
+                "redirects": "followed_within_scope" if request.view else "disabled",
+                "transport": "injected",
+            },
             scope_decision=decision.reason,
             approval_id=action.approval_id,
             media_type="application/vnd.vuln-proof-claw.http-capture+json",

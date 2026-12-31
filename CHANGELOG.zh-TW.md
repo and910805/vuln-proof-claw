@@ -29,7 +29,8 @@
 - 新增 `mission hunt`：語言模型在既有的範圍、政策、批准、預算與證據控管下探索標的，
   再由獨立的驗證者自行送出請求，檢驗每項主張。主張要先通過程式檢查才會儲存，
   中途停止的挖掘也不會呈現成沒有問題。可使用測試帳號登入，並以獨立的批准類型
-  `api_post_request` 送出 `POST`，帳密不會提供給模型，也不會儲存。需要安裝 `vuln-proof-claw[ai]`，
+  `api_post_request` 送出 `POST`，帳密不會提供給模型，也不會儲存。可加上請求標頭，並可用
+  `--browser` 以 Chromium 開啟頁面，頁面只能讀取，不能寫入。需要安裝 `vuln-proof-claw[ai]`，
   請見 `docs/HUNTER.zh-TW.md`。
 
 ### 安全性

@@ -18,13 +18,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from sqlalchemy.orm import Session
 
 from vuln_proof_claw.agent.budget import BudgetGate
 from vuln_proof_claw.agent.endpoints import EndpointRisk, classify_endpoint
 from vuln_proof_claw.agent.hunter.identities import HuntIdentities, IdentityLoginError
+from vuln_proof_claw.agent.hunter.pages import PageBrowser, PageTransport
 from vuln_proof_claw.agent.hunter.redaction import redact
 from vuln_proof_claw.audit import record_audit_event
 from vuln_proof_claw.domain.action_state import transition_action
@@ -42,7 +43,11 @@ from vuln_proof_claw.execution.http_capture import (
     HttpCaptureTransport,
     capture_parameter_digest,
 )
-from vuln_proof_claw.execution.preset_approval import PresetRefusedError, apply_preset
+from vuln_proof_claw.execution.preset_approval import (
+    PresetRefusedError,
+    apply_preset,
+    target_matches_prefix,
+)
 from vuln_proof_claw.persistence.autonomous_repositories import MissionRepository
 from vuln_proof_claw.persistence.models import ApprovalPresetRecord
 from vuln_proof_claw.persistence.repositories import (
@@ -67,9 +72,12 @@ _JSON: Final = "application/json"
 _MAXIMUM_DECODING_ROUNDS: Final = 4
 _MAXIMUM_PLAIN_VALUE_LENGTH: Final = 200
 _WAIT_SLICE_SECONDS: Final = 2.0
+_MAXIMUM_PAGE_REQUESTS: Final = 60
 
 #: Characters an ordinary request is made of. An allow list, so that a payload written
 #: in a way nobody anticipated is treated as a payload rather than waved through.
+_ROUTE_START: Final = re.compile(r"^!?/")
+_FRAGMENT_SAFE: Final = "/?:@!$&'()*+,;=-._~%"
 _PLAIN_PATH: Final = re.compile(r"[\w.~/@:+=,-]*")
 _PLAIN_VALUE: Final = re.compile(r"[\w.~/@:+=, -]*")
 _PAYLOAD_SHAPE: Final = re.compile(
@@ -96,6 +104,9 @@ _METHOD_OVERRIDE: Final = re.compile(r"_?(?:http[-_]?)?method|x-http-method(?:-o
 _CREDENTIAL_FIELD: Final = re.compile(
     r"pass(?:word|wd|phrase|code)|pwd|\botp\b|totp|mfa|2fa|two_?factor", re.IGNORECASE
 )
+#: Headers that say who is asking. Never combined with an account of ours.
+_CREDENTIAL_HEADERS: Final = frozenset({"authorization", "cookie"})
+_ORDINARY_HEADERS: Final = frozenset({"accept", "accept-language", "x-requested-with"})
 _GRAPHQL_WRITE: Final = re.compile(r"\b(?:mutation|subscription)\b", re.IGNORECASE)
 
 #: Whole words, unlike the shared endpoint rule, which matches inside words and would
@@ -139,12 +150,65 @@ class Capture:
     masked: int
     identity: str = ""
     request_body: str = ""
+    request_headers: tuple[tuple[str, str], ...] = ()
+    #: ``browser`` when this is the report of a page visit, not a response body.
+    view: str = ""
+    fragment: str = ""
     #: What the gateway noticed about this response, for the model to read.
     note: str = ""
 
     @property
     def url(self) -> str:
         return f"{self.target}?{self.query}" if self.query else self.target
+
+    @property
+    def address(self) -> str:
+        """The URL with its fragment, as a browser is given it."""
+        return f"{self.url}#{self.fragment}" if self.fragment else self.url
+
+
+@dataclass(frozen=True, slots=True)
+class _Wanted:
+    """One request as the model asked for it."""
+
+    method: str
+    url: str
+    identity: str = ""
+    content_type: str = ""
+    body: str = ""
+    headers: tuple[tuple[str, str], ...] = ()
+    view: Literal["", "browser"] = ""
+
+
+def _names_a_change(path: str) -> bool:
+    return bool(_STATE_CHANGING_WORDS.intersection(w.lower() for w in _WORD.findall(path)))
+
+
+def _require_harmless_headers(
+    method: str, headers: tuple[tuple[str, str], ...]
+) -> tuple[tuple[str, str], ...]:
+    """Refuse headers that turn a request into another one. Return the rest, lower-cased.
+
+    Some servers take the path from a header such as ``X-Original-URL``, so a value that
+    looks like a path is held to the same rules as the path itself.
+    """
+    lowered = tuple((name.strip().lower(), _decoded(value.strip())) for name, value in headers)
+    for name, value in lowered:
+        if _METHOD_OVERRIDE.fullmatch(name):
+            raise GatewayRefusedError("method_override_refused")
+        if name == "authorization" and not value.lower().startswith("bearer "):
+            raise GatewayRefusedError("credential_guess_refused")
+        if name in _CREDENTIAL_HEADERS:
+            continue
+        if _DESTRUCTIVE_PARAMETER.search(value):
+            raise GatewayRefusedError("destructive_parameter_refused")
+        if value.startswith(("/", "http:", "https:")):
+            path = urlsplit(value).path or "/"
+            if classify_endpoint(method, path).risk is EndpointRisk.DESTRUCTIVE:
+                raise GatewayRefusedError("destructive_path_refused")
+            if method == "POST" and _CREDENTIAL_FIELD.search(path):
+                raise GatewayRefusedError("credential_change_refused")
+    return lowered
 
 
 def _decoded(value: str) -> str:
@@ -189,8 +253,15 @@ def _body_pairs(content_type: str, body: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def classify_request(
-    target: str, query: str, *, method: str = "GET", content_type: str = "", body: str = ""
+def classify_request(  # noqa: PLR0913 - every part of a request decides what it does
+    target: str,
+    query: str,
+    *,
+    method: str = "GET",
+    content_type: str = "",
+    body: str = "",
+    headers: tuple[tuple[str, str], ...] = (),
+    fragment: str = "",
 ) -> str:
     """Return the action type a request amounts to, or refuse it outright.
 
@@ -201,6 +272,12 @@ def classify_request(
     fields = parse_qsl(query, keep_blank_values=True)
     if method == "POST":
         fields += _body_pairs(content_type, body)
+    if fragment:
+        # "#/orders" is how single-page applications write an ordinary address.
+        route, _, parameters = fragment.partition("?")
+        fields.append(("", _ROUTE_START.sub("", route)))
+        fields += parse_qsl(parameters, keep_blank_values=True)
+    added = _require_harmless_headers(method, headers)
     pairs = [
         (_decoded(name), _decoded(value))
         for name, value in fields
@@ -223,7 +300,8 @@ def classify_request(
             raise GatewayRefusedError("credential_change_refused")
         return _POST
     ordinary = (
-        not _STATE_CHANGING_WORDS.intersection(word.lower() for word in _WORD.findall(path))
+        not _names_a_change(path)
+        and all(name in _ORDINARY_HEADERS for name, _value in added)
         and _PLAIN_PATH.fullmatch(path) is not None
         and ".." not in path
         and "//" not in path
@@ -231,7 +309,7 @@ def classify_request(
             len(part) <= _MAXIMUM_PLAIN_VALUE_LENGTH
             and _PLAIN_VALUE.fullmatch(part) is not None
             and _PAYLOAD_SHAPE.search(part) is None
-            for pair in pairs
+            for pair in (*pairs, *added)
             for part in pair
         )
     )
@@ -262,6 +340,7 @@ class TargetGateway:
         role: str,
         preset_id: str | None = None,
         identities: HuntIdentities | None = None,
+        browser: PageBrowser | None = None,
         limits: HttpCaptureLimits | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], None] = time.sleep,
@@ -273,6 +352,7 @@ class TargetGateway:
         self._role = role
         self._preset_id = preset_id
         self._identities = identities
+        self._browser = browser
         self._limits = limits or HttpCaptureLimits()
         self._clock = clock
         self._sleep = sleep
@@ -300,7 +380,7 @@ class TargetGateway:
             raise HuntHaltedError("mission_not_running")
         return mission
 
-    def send(
+    def send(  # noqa: PLR0913 - the parts of one request
         self,
         method: str,
         url: str,
@@ -308,10 +388,19 @@ class TargetGateway:
         identity: str = "",
         content_type: str = "",
         body: str = "",
+        headers: tuple[tuple[str, str], ...] = (),
     ) -> Capture:
         """Perform one request, or raise saying precisely why it did not happen."""
+        return self._perform(_Wanted(method, url, identity, content_type, body, headers))
+
+    def open_page(self, url: str, *, identity: str = "") -> Capture:
+        """Open a page in the browser and return the report of what it did."""
+        return self._perform(_Wanted("GET", url, identity, view="browser"))
+
+    def _perform(self, wanted: _Wanted) -> Capture:
+        method, identity = wanted.method, wanted.identity
         try:
-            capture = self._send(method, url, identity, content_type, body)
+            capture = self._send(wanted)
             if self._identities is None or not self._identities.looks_logged_out(
                 identity, capture.target, capture.status_code, capture.headers
             ) or not identity:
@@ -324,8 +413,10 @@ class TargetGateway:
                     "the session may have ended before this request; it has been renewed. "
                     "This response says nothing about access control. Send it again to find out",
                 )
-            again = self._send(method, url, identity, content_type, body)
-            if again.status_code == capture.status_code:
+            again = self._send(wanted)
+            if self._identities.looks_logged_out(
+                identity, again.target, again.status_code, again.headers
+            ):
                 self._identities.confirm_denial(identity, again.target, again.status_code)
                 return self._noted(again, "refused with a fresh session too")
             return self._noted(again, "the session had ended and was renewed first")
@@ -369,8 +460,11 @@ class TargetGateway:
         if failure:
             raise GatewayRefusedError("identity_login_failed")
 
-    def _require_usable(self, identity: str, method: str, target: str) -> None:
+    def _require_usable(self, wanted: _Wanted, target: str) -> None:
+        identity, method = wanted.identity, wanted.method
         if identity:
+            if any(name.strip().lower() in _CREDENTIAL_HEADERS for name, _ in wanted.headers):
+                raise GatewayRefusedError("identity_with_credential_header_refused")
             if self._identities is None or identity not in self._identities.names:
                 raise GatewayRefusedError("unknown_identity")
             if identity in self._identities.failures:
@@ -385,22 +479,31 @@ class TargetGateway:
         ):
             raise GatewayRefusedError("login_path_refused")
 
-    def _send(
-        self, method: str, url: str, identity: str, content_type: str, body: str
-    ) -> Capture:
+    def _send(self, wanted: _Wanted) -> Capture:
         mission = self.require_live()
+        method, body = wanted.method, wanted.body
+        if wanted.view and self._browser is None:
+            raise GatewayRefusedError("browser_not_enabled")
         if method not in {"GET", "HEAD", "POST"}:
             raise GatewayRefusedError("method_not_supported")
-        if method != "POST" and (body or content_type):
+        if method != "POST" and (body or wanted.content_type):
             raise GatewayRefusedError("body_only_allowed_on_post")
         try:
-            target = str(normalize_target(url))
-            query = normalize_query(urlsplit(url).query)
+            parts = urlsplit(wanted.url)
+            target = str(normalize_target(wanted.url))
+            query = normalize_query(parts.query)
+            fragment = quote(parts.fragment, safe=_FRAGMENT_SAFE) if wanted.view else ""
         except (DomainValidationError, ValueError) as error:
             raise GatewayRefusedError("invalid_url") from error
-        self._require_usable(identity, method, target)
+        self._require_usable(wanted, target)
         action_type = classify_request(
-            target, query, method=method, content_type=content_type, body=body
+            target,
+            query,
+            method=method,
+            content_type=wanted.content_type,
+            body=body,
+            headers=wanted.headers,
+            fragment=fragment,
         )
         try:
             draft = HttpCaptureRequest(
@@ -409,8 +512,11 @@ class TargetGateway:
                 target=target,
                 query=query,
                 body=body,
-                content_type=content_type,
-                identity=identity,
+                content_type=wanted.content_type,
+                identity=wanted.identity,
+                extra_headers=wanted.headers,
+                view=wanted.view,
+                fragment=fragment,
             )
         except DomainValidationError as error:
             raise GatewayRefusedError("invalid_request") from error
@@ -425,8 +531,12 @@ class TargetGateway:
         self._session.commit()
 
         request = replace(draft, action_id=queued.id)
+        coordinator, page = self._coordinator, None
+        if request.view:
+            page = self._page_transport(mission, request, at=now)
+            coordinator = HttpCaptureCoordinator(self._session, page)
         try:
-            result = self._coordinator.capture(request, limits=self._limits, at=now)
+            result = coordinator.capture(request, limits=self._limits, at=now)
         except HttpCaptureError as error:
             self._session.rollback()
             self._cancel(self._stored(queued))
@@ -440,6 +550,11 @@ class TargetGateway:
                 engine=ENGINE_NAME,
             )
         )
+        for moment in [] if page is None else page.sent_at[1:]:
+            # The first was charged before the visit, like any other request.
+            BudgetGate(self._session, mission).record_request(
+                host=normalize_target(target).host, at=moment or now
+            )
         self._session.commit()
         if result.evidence is None or result.response is None:
             raise GatewayRefusedError(result.error_code or "capture_failed")
@@ -456,11 +571,60 @@ class TargetGateway:
             headers=headers,
             body=shown,
             masked=masked_body,
-            identity=identity,
+            identity=wanted.identity,
             request_body=body,
+            request_headers=request.extra_headers,
+            view=request.view,
+            fragment=request.fragment,
         )
         self.captures[capture.evidence_id] = capture
         return capture
+
+    def _page_transport(
+        self, mission: Mission, request: HttpCaptureRequest, *, at: datetime
+    ) -> PageTransport:
+        """Return a browser visit held to this mission's scope, rate, and approval."""
+        scope = ScopeRepository(self._session).get(mission.engagement_id)
+        if self._browser is None or scope is None:  # pragma: no cover - checked before
+            raise HuntHaltedError("engagement_scope_unavailable")
+        preset = (
+            None
+            if self._preset_id is None
+            else self._session.get(ApprovalPresetRecord, self._preset_id)
+        )
+        prefixes = (
+            tuple(preset.target_prefixes)
+            if preset is not None and preset.enabled and _EXPLOIT in preset.action_types
+            else ()
+        )
+
+        def admits(method: str, url: str) -> bool:
+            """Return whether the page may make this request on its own."""
+            try:
+                target = str(normalize_target(url))
+                query = normalize_query(urlsplit(url).query)
+                if method not in {"GET", "HEAD"}:
+                    return False
+                if (target, query) == (request.target, request.query):
+                    return True
+                kind = classify_request(target, query)
+            except (GatewayRefusedError, DomainValidationError, ValueError):
+                return False
+            if kind == _PROBE:
+                return True
+            return not _names_a_change(_decoded(urlsplit(target).path)) and any(
+                target_matches_prefix(target, prefix) for prefix in prefixes
+            )
+
+        left = BudgetGate(self._session, mission).sustained_requests(at=at)
+        return PageTransport(
+            self._browser,
+            scope,
+            self._identities,
+            admits=admits,
+            interval_seconds=60 / mission.budget.requests_per_minute_per_domain,
+            maximum_requests=min(_MAXIMUM_PAGE_REQUESTS, left + 1),
+        )
 
     def _propose(
         self, mission: Mission, action_type: str, request: HttpCaptureRequest
@@ -506,6 +670,8 @@ class TargetGateway:
                 "risk_level": decision.risk_level.value,
                 "method": request.method,
                 "identity": request.identity,
+                "view": request.view,
+                "header_names": [name for name, _value in request.extra_headers],
                 "body_sha256": (
                     hashlib.sha256(request.body.encode()).hexdigest() if request.body else ""
                 ),

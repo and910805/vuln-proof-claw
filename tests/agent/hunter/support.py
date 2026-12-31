@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from time import sleep
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -29,6 +30,7 @@ from vuln_proof_claw.agent.hunter.llm import (
     ToolSpec,
     priced_usage,
 )
+from vuln_proof_claw.agent.hunter.pages import PageBrowser
 from vuln_proof_claw.config.identities import IdentityBundle, resolve_credentials
 from vuln_proof_claw.domain.autonomous import Mission, MissionBudget
 from vuln_proof_claw.domain.enums import RiskLevel
@@ -121,12 +123,36 @@ class _Lab(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         query = parse_qs(parts.query)
         self.server.seen.append(self.path)  # type: ignore[attr-defined]
+        self.server.headers_seen.append(dict(self.headers.items()))  # type: ignore[attr-defined]
         if self._account(parts.path):
             return
         status, body = 200, "<html><title>Shop</title><a href='/api/orders?id=1'></a></html>"
         if parts.path == "/api/orders":
             owner = {"1": "alice", "2": "bob"}.get(query.get("id", [""])[0], "nobody")
             body = f'{{"owner": "{owner}", "national_id": "{EXAMPLE_ID}"}}'
+        elif parts.path == "/xss":
+            body = f"<title>x</title><p>{query.get('q', [''])[0]}</p>"
+        elif parts.path == "/app":
+            body = (
+                "<title>app</title><p id=p></p><script>"
+                "p.textContent = 'hash ' + decodeURIComponent(location.hash);"
+                "fetch('/api/orders?id=2').then(r => r.text()).then(t => p.append(t));"
+                "fetch('/api/private/bob').then(r => r.text()).then(t => p.append(t));"
+                "fetch('/api/find', {method: 'POST', body: 'x'}).catch(() => 0);"
+                "fetch('/account/logout').catch(() => 0); fetch('/api/deleteAll').catch(() => 0);"
+                "fetch('http://127.0.0.2:1/out').catch(() => 0);"
+                "</script>"
+            )
+        elif parts.path == "/late":
+            body = (
+                "<p id=p>waiting</p><script>fetch('/api/late').then(r => r.text())"
+                ".then(t => document.getElementById('p').append(t));</script>"
+            )
+        elif parts.path == "/api/late":
+            sleep(4)
+            body = "the late answer"
+        elif parts.path == "/host":
+            body = f"<link href='//{self.headers.get('X-Forwarded-Host', 'shop.test')}/a.css'>"
         elif parts.path == "/search":
             term = query.get("q", [""])[0]
             broken = "'" in term
@@ -143,6 +169,7 @@ class Lab:
         self.port = server.server_port
         self.base = f"http://127.0.0.1:{self.port}"
         self.seen: list[str] = server.seen  # type: ignore[attr-defined]
+        self.headers_seen: list[dict[str, str]] = server.headers_seen  # type: ignore[attr-defined]
         self.posted: list[tuple[str, str]] = server.posted  # type: ignore[attr-defined]
         self.sessions: dict[str, str] = server.sessions  # type: ignore[attr-defined]
 
@@ -151,6 +178,7 @@ class Lab:
 def running_lab() -> Generator[Lab, None, None]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Lab)
     server.seen = []  # type: ignore[attr-defined]
+    server.headers_seen = []  # type: ignore[attr-defined]
     server.posted = []  # type: ignore[attr-defined]
     server.sessions = {}  # type: ignore[attr-defined]
     thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -271,7 +299,11 @@ class World:
         return HuntIdentities(self.scope, bundle, resolve_credentials(bundle)[0])
 
     def gateway(
-        self, *, preset_id: str | None = None, identities: HuntIdentities | None = None
+        self,
+        *,
+        preset_id: str | None = None,
+        identities: HuntIdentities | None = None,
+        browser: PageBrowser | None = None,
     ) -> TargetGateway:
         return TargetGateway(
             self.session,
@@ -281,6 +313,7 @@ class World:
             role="test",
             preset_id=preset_id,
             identities=identities,
+            browser=browser,
             clock=self.clock.now,
             sleep=self.clock.sleep,
         )
@@ -291,6 +324,7 @@ class World:
         *,
         verifier: ScriptedModel | None = None,
         identities: HuntIdentities | None = None,
+        browser: PageBrowser | None = None,
         **config: Any,
     ) -> Hunt:
         return Hunt(
@@ -301,6 +335,7 @@ class World:
             HuntConfig(entry_url=self.lab.base, **config),
             verifier_model=verifier,
             identities=identities,
+            browser=browser,
             clock=self.clock.now,
             sleep=self.clock.sleep,
         )
@@ -335,9 +370,15 @@ def call(name: str, **arguments: Any) -> Step:
     return step
 
 
-def get(url: str, identity: str = "") -> Step:
+def get(url: str, identity: str = "", *headers: str) -> Step:
     return call(
-        "http_request", method="GET", url=url, identity=identity, body_type="none", body=""
+        "http_request",
+        method="GET",
+        url=url,
+        identity=identity,
+        body_type="none",
+        body="",
+        headers=list(headers),
     )
 
 

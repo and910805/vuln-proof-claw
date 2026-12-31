@@ -272,6 +272,7 @@ def test_bad_arguments_are_returned_to_the_model(world: World) -> None:
             identity="",
             body_type="none",
             body="",
+            headers=[],
         ),
         call("http_request", url=world.lab.base),
         call("run_shell", command="id"),
