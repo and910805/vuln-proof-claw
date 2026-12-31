@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import sys
 from collections.abc import Generator
 from typing import Any
 
@@ -68,6 +70,16 @@ def test_human_logging_is_readable(capsys: pytest.CaptureFixture[str]) -> None:
     assert "hidden_event" not in output
     assert "visible_event" in output
     assert "action-1" in output
+
+
+def test_logs_can_be_kept_out_of_standard_output(capsys: pytest.CaptureFixture[str]) -> None:
+    configure_logging(stream=sys.stderr)
+
+    logging.getLogger("httpx").info("HTTP Request: POST https://example.test/")
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "HTTP Request" in captured.err
 
 
 def test_invalid_log_level_is_rejected() -> None:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
@@ -32,6 +31,7 @@ from vuln_proof_claw.domain.action_state import TERMINAL_ACTION_STATES, transiti
 from vuln_proof_claw.domain.enums import ActionState, RiskLevel
 from vuln_proof_claw.domain.identifiers import ActionId, EngagementId, new_identifier
 from vuln_proof_claw.domain.models import Action, Approval
+from vuln_proof_claw.execution.preset_approval import PresetRefusedError, apply_preset
 from vuln_proof_claw.persistence.models import ApprovalPresetRecord
 from vuln_proof_claw.persistence.repositories import (
     ActionRepository,
@@ -80,23 +80,6 @@ def _preset_summary(row: ApprovalPresetRecord) -> ApprovalPresetSummary:
         enabled=row.enabled,
         created_by=row.created_by,
         created_at=row.created_at,
-    )
-
-
-def _target_matches_prefix(target: str, prefix: str) -> bool:
-    target_url = urlsplit(target)
-    prefix_url = urlsplit(prefix)
-    target_port = target_url.port or (443 if target_url.scheme == "https" else 80)
-    prefix_port = prefix_url.port or (443 if prefix_url.scheme == "https" else 80)
-    prefix_path = prefix_url.path.rstrip("/") or "/"
-    path_matches = prefix_path in {"/", target_url.path} or target_url.path.startswith(
-        f"{prefix_path}/"
-    )
-    return (
-        target_url.scheme == prefix_url.scheme
-        and target_url.hostname == prefix_url.hostname
-        and target_port == prefix_port
-        and path_matches
     )
 
 
@@ -206,50 +189,23 @@ def apply_approval_preset(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="approval_preset_not_found"
         )
-    if not preset.enabled:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="approval_preset_disabled")
-    if action.action_type not in preset.action_types:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT, detail="preset_action_type_mismatch"
+    try:
+        saved, approval = apply_preset(
+            session,
+            stored_action,
+            preset,
+            actor=principal.identity,
+            at=datetime.now(UTC),
         )
-    if not any(
-        _target_matches_prefix(action.normalized_target, prefix)
-        for prefix in preset.target_prefixes
-    ):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="preset_target_mismatch")
-    if int(action.risk_level.value[1]) > int(preset.maximum_risk[1]):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="preset_risk_exceeded")
-
-    timestamp = datetime.now(UTC)
-    engagement = EngagementRepository(session).get(action.engagement_id)
-    if engagement is None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="engagement_missing")
-    expires_at = min(
-        timestamp + timedelta(seconds=preset.approval_ttl_seconds),
-        engagement.entity.ends_at,
-    )
-    approval = Approval(
-        engagement_id=action.engagement_id,
-        action_type=action.action_type,
-        normalized_target=action.normalized_target,
-        parameter_digest=action.parameter_digest,
-        risk_level=action.risk_level,
-        expires_at=expires_at,
-        permitted_executions=1,
-        approver=preset.created_by,
-        approved_at=timestamp,
-    )
-    ApprovalRepository(session).add(approval)
-    queued = transition_action(action, ActionState.QUEUED, approval=approval, at=timestamp)
-    saved = _save_action(repository, queued, expected_version=stored_action.version)
-    record_audit_event(
-        session,
-        action.engagement_id,
-        "approval_preset.applied",
-        principal.identity,
-        {"preset_id": preset.id, "action_id": action.id, "approval_id": approval.id},
-        at=timestamp,
-    )
+    except PresetRefusedError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=error.code
+        ) from error
+    except ConcurrentUpdateError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="action_concurrently_modified",
+        ) from error
     session.commit()
     return ActionMutationResponse(
         action_id=action.id,

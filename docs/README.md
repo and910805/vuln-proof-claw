@@ -9,6 +9,7 @@ New here? Start with the [project README](../README.md). CI rejects an English d
 - [Web console](WEB_UI.md)
 - [URL assessment](PASSIVE_ASSESSMENT.md)
 - [Running missions](AUTONOMOUS_MISSIONS.md)
+- [Model-driven hunting](HUNTER.md)
 - [Codex and Claude Code MCP setup](MCP_SETUP.md)
 - [Authentication and approvals](AUTH_AND_APPROVALS.md)
 - [Control-plane workflow API](WORKFLOW_API.md)

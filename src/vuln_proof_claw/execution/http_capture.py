@@ -1,10 +1,16 @@
-"""Fail-closed orchestration for structured GET/HEAD HTTP evidence capture."""
+"""Fail-closed orchestration for structured HTTP evidence capture.
+
+A plain capture is a GET or HEAD without a session and is recorded as ``http-v1``. A
+request with a body, or sent as a named identity, is recorded as ``http-v2``. Only a
+transport built for the second kind will send it; the others refuse it.
+"""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol, cast
@@ -28,7 +34,10 @@ from vuln_proof_claw.execution.http_contract import http_parameter_digest
 from vuln_proof_claw.persistence.repositories import ActionRepository
 from vuln_proof_claw.policy.scope import normalize_query, normalize_target
 
-_ALLOWED_METHODS = frozenset({"GET", "HEAD"})
+_ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST"})
+BODY_CONTENT_TYPES = frozenset({"application/json", "application/x-www-form-urlencoded"})
+MAX_REQUEST_BODY_BYTES = 16 * 1024
+_IDENTITY_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 _ALLOWED_REQUEST_HEADERS = frozenset({"accept", "user-agent"})
 _MAX_HEADER_COUNT = 100
 _MAX_HEADER_BYTES = 64 * 1024
@@ -52,7 +61,7 @@ class CaptureTransportError(HttpCaptureError):
 
 
 class InvalidHttpCaptureEvidenceError(HttpCaptureError):
-    """Stored bytes are not a canonical, self-consistent http-v1 capture document."""
+    """Stored bytes are not a canonical, self-consistent capture document."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,10 +69,14 @@ class HttpCaptureRequest:
     """Protected request parameters bound to an existing queued Action."""
 
     action_id: ActionId
-    method: Literal["GET", "HEAD"]
+    method: Literal["GET", "HEAD", "POST"]
     target: str
     headers: tuple[tuple[str, str], ...] = ()
     query: str = ""
+    body: str = ""
+    content_type: str = ""
+    identity: str = ""
+    """Name of the account it is sent as. Never a credential: the transport adds that."""
 
     def __post_init__(self) -> None:
         """Split the query from the target.
@@ -75,7 +88,16 @@ class HttpCaptureRequest:
         """
         method = self.method.upper()
         if method not in _ALLOWED_METHODS:
-            raise DomainValidationError("HTTP capture only supports GET and HEAD")
+            raise DomainValidationError("HTTP capture only supports GET, HEAD and POST")
+        if method == "POST":
+            if self.content_type not in BODY_CONTENT_TYPES:
+                raise DomainValidationError("a POST must declare a supported content type")
+            if len(self.body.encode()) > MAX_REQUEST_BODY_BYTES:
+                raise DomainValidationError("request body exceeds limit")
+        elif self.body or self.content_type:
+            raise DomainValidationError("only a POST may carry a body")
+        if self.identity and _IDENTITY_NAME.fullmatch(self.identity) is None:
+            raise DomainValidationError("identity name is invalid")
         inline = urlsplit(self.target).query
         if inline and self.query:
             raise DomainValidationError("query supplied both inline and explicitly")
@@ -85,6 +107,27 @@ class HttpCaptureRequest:
         object.__setattr__(self, "target", normalized_target)
         object.__setattr__(self, "headers", normalized_headers)
         object.__setattr__(self, "query", normalize_query(inline or self.query))
+
+    @property
+    def extension(self) -> dict[str, str]:
+        """Return what makes this more than a plain read, or nothing."""
+        fields: dict[str, str] = {}
+        if self.method == "POST":
+            fields |= {"body": self.body, "content_type": self.content_type}
+        if self.identity:
+            fields["identity"] = self.identity
+        return fields
+
+    def as_recorded(self) -> dict[str, object]:
+        """Return the request as evidence and its metadata both state it."""
+        recorded: dict[str, object] = {
+            "headers": [list(item) for item in self.headers],
+            "method": self.method,
+            "target": self.target,
+        }
+        if self.query:
+            recorded["query"] = self.query
+        return {**recorded, **self.extension}
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,12 +235,13 @@ def _normalize_headers(
 
 
 def capture_parameter_digest(request: HttpCaptureRequest) -> str:
-    """Bind an Action to the exact method, target, query, and safe request headers."""
+    """Bind an Action to everything that decides what the request does."""
     return http_parameter_digest(
         method=request.method,
         target=request.target,
         headers=request.headers,
         query=request.query,
+        extension=request.extension,
     )
 
 
@@ -211,17 +255,10 @@ def http_capture_evidence_bytes(
     reproduce the exact request from the evidence alone. It is omitted when empty so
     that a capture without a query hashes to the same document it always did.
     """
-    recorded_request: dict[str, object] = {
-        "headers": [list(item) for item in request.headers],
-        "method": request.method,
-        "target": request.target,
-    }
-    if request.query:
-        recorded_request["query"] = request.query
     return canonical_json(
         {
-            "capture_schema": "http-v1",
-            "request": recorded_request,
+            "capture_schema": "http-v2" if request.extension else "http-v1",
+            "request": request.as_recorded(),
             "response": {
                 "body_base64": base64.b64encode(response.body).decode("ascii"),
                 "body_sha256": hashlib.sha256(response.body).hexdigest(),
@@ -280,12 +317,12 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
         root = _capture_object(
             document, required=frozenset({"capture_schema", "request", "response"})
         )
-        if root["capture_schema"] != "http-v1":
+        if root["capture_schema"] not in {"http-v1", "http-v2"}:
             raise InvalidHttpCaptureEvidenceError("http_capture_schema_invalid")
         request_data = _capture_object(
             root["request"],
             required=frozenset({"headers", "method", "target"}),
-            optional=frozenset({"query"}),
+            optional=frozenset({"query", "body", "content_type", "identity"}),
         )
         response_data = _capture_object(
             root["response"],
@@ -296,6 +333,9 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
         method = request_data["method"]
         target = request_data["target"]
         query = request_data.get("query", "")
+        request_body = request_data.get("body", "")
+        content_type = request_data.get("content_type", "")
+        identity = request_data.get("identity", "")
         final_target = response_data["final_target"]
         status_code = response_data["status_code"]
         encoded_body = response_data["body_base64"]
@@ -305,6 +345,9 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
             or method not in _ALLOWED_METHODS
             or not isinstance(target, str)
             or not isinstance(query, str)
+            or not isinstance(request_body, str)
+            or not isinstance(content_type, str)
+            or not isinstance(identity, str)
             or not isinstance(final_target, str)
             or not isinstance(status_code, int)
             or isinstance(status_code, bool)
@@ -314,10 +357,13 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
             raise InvalidHttpCaptureEvidenceError("http_capture_fields_invalid")
         request = HttpCaptureRequest(
             action_id=action_id,
-            method=cast('Literal["GET", "HEAD"]', method),
+            method=cast('Literal["GET", "HEAD", "POST"]', method),
             target=target,
             headers=_capture_headers(request_data["headers"]),
             query=query,
+            body=request_body,
+            content_type=content_type,
+            identity=identity,
         )
         body = base64.b64decode(encoded_body, validate=True)
         if len(body) > _MAX_RESPONSE_BYTES or hashlib.sha256(body).hexdigest() != body_sha256:
@@ -402,12 +448,7 @@ class HttpCaptureCoordinator:
             action_id=action.id,
             tool_name="http-capture",
             tool_version="v1",
-            normalized_parameters={
-                "headers": [list(item) for item in request.headers],
-                "method": request.method,
-                "target": request.target,
-                **({"query": request.query} if request.query else {}),
-            },
+            normalized_parameters=request.as_recorded(),
             captured_at=timestamp,
             duration_ms=response.duration_ms,
             worker_image=self._transport.identity,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -24,7 +24,10 @@ from vuln_proof_claw.cli.mission import (
     set_mission_state,
     validate_definition,
 )
-from vuln_proof_claw.config.engagement import load_engagement_definition
+from vuln_proof_claw.config.engagement import (
+    EngagementDefinition,
+    load_engagement_definition,
+)
 from vuln_proof_claw.domain.enums import MissionState
 from vuln_proof_claw.domain.identifiers import MissionId
 from vuln_proof_claw.persistence.autonomous_repositories import MissionRepository
@@ -74,8 +77,16 @@ def test_validate_command_fails_for_an_invalid_definition(tmp_path: Path) -> Non
     assert result.exit_code == 1
 
 
+def _open_example() -> EngagementDefinition:
+    """Return the shipped example with a window that is open whenever this test runs."""
+    now = datetime.now(UTC)
+    return load_engagement_definition(EXAMPLE).model_copy(
+        update={"starts_at": now - timedelta(days=1), "ends_at": now + timedelta(days=1)}
+    )
+
+
 def test_creating_from_a_definition_registers_scope_and_mission(engine: Engine) -> None:
-    definition = load_engagement_definition(EXAMPLE)
+    definition = _open_example()
     factory = session_factory(engine)
     with factory.begin() as session:
         report = create_from_definition(session, definition)
@@ -93,7 +104,7 @@ def test_creating_from_a_definition_registers_scope_and_mission(engine: Engine) 
 
 
 def test_a_created_mission_inherits_the_definition_budget(engine: Engine) -> None:
-    definition = load_engagement_definition(EXAMPLE)
+    definition = _open_example()
     factory = session_factory(engine)
     with factory.begin() as session:
         report = create_from_definition(session, definition)

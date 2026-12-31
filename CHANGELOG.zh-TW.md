@@ -26,6 +26,11 @@
 - 新增 `HttpCaptureExecutor`，將自主循環接上既有的證據擷取路徑，
   使一次循環能產生雜湊鏈證據與一筆觀察紀錄。
 - 新增 Alembic 修訂版本 `0010_autonomous_missions`。
+- 新增 `mission hunt`：語言模型在既有的範圍、政策、批准、預算與證據控管下探索標的，
+  再由獨立的驗證者自行送出請求，檢驗每項主張。主張要先通過程式檢查才會儲存，
+  中途停止的挖掘也不會呈現成沒有問題。可使用測試帳號登入，並以獨立的批准類型
+  `api_post_request` 送出 `POST`，帳密不會提供給模型，也不會儲存。需要安裝 `vuln-proof-claw[ai]`，
+  請見 `docs/HUNTER.zh-TW.md`。
 
 ### 安全性
 

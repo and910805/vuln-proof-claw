@@ -1,0 +1,263 @@
+"""The tools a model is given, and nothing else.
+
+There is no shell, no file access, and no way to reach the network except through the
+gateway. The hunter and the verifier share the reading tools; each has exactly one way to
+state a conclusion, and that conclusion is checked before it is accepted.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Final
+
+from vuln_proof_claw.agent.hunter.gateway import (
+    Capture,
+    GatewayRefusedError,
+    TargetGateway,
+)
+from vuln_proof_claw.agent.hunter.llm import ToolCall, ToolSpec
+from vuln_proof_claw.agent.hunter.loop import ToolReply
+from vuln_proof_claw.domain.enums import FindingSeverity
+
+_PREVIEW_CHARACTERS: Final = 6_000
+_MAXIMUM_READ_CHARACTERS: Final = 12_000
+_MAXIMUM_MATCHES: Final = 10
+_MATCH_CONTEXT: Final = 200
+
+#: Column widths in the database, so an overlong title is returned to the model instead of
+#: failing the insert.
+_LENGTH_LIMITS: Final = {"title": 300, "vulnerability_class": 100, "category": 100}
+_DEFAULT_LENGTH_LIMIT: Final = 8_000
+
+_REFUSAL_HELP: Final = {
+    "approval_required": "This request looks like an exploit attempt and no approval covers it. "
+    "Work with ordinary requests, or record a lead so a person can decide.",
+    "risk_exceeds_engagement_maximum": "This request looks like an exploit attempt and the "
+    "engagement does not allow that risk level. Work with ordinary requests or record a lead.",
+    "destructive_path_refused": "The path contains a destructive verb and is never requested.",
+    "destructive_parameter_refused": "A parameter contains a destructive verb and is never sent.",
+    "preset_action_type_mismatch": "The approval does not cover this kind of request. A POST "
+    "needs its own approval. Record a lead.",
+    "login_path_refused": "Logins are done for you. Set 'identity' instead.",
+    "credential_change_refused": "Requests that carry or change credentials are never sent. "
+    "Record a lead.",
+    "graphql_write_refused": "GraphQL mutations are never sent. Queries are allowed.",
+    "identity_login_failed": "This account cannot log in, so nothing can be concluded about "
+    "what it can or cannot do.",
+}
+
+
+_CONTENT_TYPES: Final = {
+    "none": "",
+    "json": "application/json",
+    "form": "application/x-www-form-urlencoded",
+}
+
+
+class ToolInputError(Exception):
+    """The arguments do not match the tool's schema."""
+
+
+def _object(**properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+def _text(description: str) -> dict[str, Any]:
+    return {"type": "string", "description": description}
+
+
+HTTP_REQUEST: Final = ToolSpec(
+    "http_request",
+    "Send one request to the authorised target and store the response as evidence. A POST "
+    "always needs an approval, so use GET where it answers the question. Cookies and custom "
+    "headers cannot be set; name an identity to act as a logged-in account. Redirects are not "
+    "followed. Returns an evidence_id, the status, the headers, and the start of the body.",
+    _object(
+        method={"type": "string", "enum": ["GET", "HEAD", "POST"]},
+        url=_text("Absolute URL, with any query string percent-encoded."),
+        identity=_text("Name of a supplied account, or an empty string for no login."),
+        body_type={
+            "type": "string",
+            "enum": ["none", "json", "form"],
+            "description": "Format of the body. 'none' for GET and HEAD.",
+        },
+        body=_text("The POST body, or an empty string."),
+    ),
+)
+READ_EVIDENCE: Final = ToolSpec(
+    "read_evidence",
+    "Read more of a response already captured in this run, without contacting the target. "
+    "Set 'find' to search the body for literal text, or leave it empty to read from 'offset'.",
+    _object(
+        evidence_id=_text("An evidence_id returned by http_request."),
+        offset={"type": "integer", "description": "Character position to start from."},
+        find=_text("Literal text to search for, or an empty string."),
+    ),
+)
+RECORD_LEAD: Final = ToolSpec(
+    "record_lead",
+    "Save a hypothesis you cannot prove with these tools, for example one that needs an "
+    "account, a request type, or an approval you do not have. A lead is not a finding.",
+    _object(
+        title=_text("Short title."),
+        hypothesis=_text("What may be wrong, and what observation suggested it."),
+        category=_text("Vulnerability class."),
+        url=_text("The endpoint concerned."),
+    ),
+)
+REPORT_FINDING: Final = ToolSpec(
+    "report_finding",
+    "Report one vulnerability you have demonstrated. It is checked at once and sent back if "
+    "the evidence does not support it, then tested by an independent verifier.",
+    _object(
+        title=_text("One line naming the weakness and the endpoint."),
+        vulnerability_class=_text("For example 'SQL injection' or 'Sensitive data exposure'."),
+        cwe_id=_text("For example 'CWE-89', or an empty string if none fits."),
+        severity={"type": "string", "enum": [item.value for item in FindingSeverity]},
+        payload_evidence_id=_text("The response that shows the problem."),
+        control_evidence_id=_text(
+            "A comparable response without the problem. Required for high and critical; "
+            "otherwise may be an empty string."
+        ),
+        proof_quote=_text(
+            "Text copied exactly from the payload response that is absent from the control."
+        ),
+        impact=_text("What an attacker gains, limited to what the evidence shows."),
+        remediation=_text("How to fix it."),
+    ),
+)
+FINISH: Final = ToolSpec(
+    "finish",
+    "End the hunt once the reachable surface has been examined.",
+    _object(
+        summary=_text("What was examined and what was concluded."),
+        untested={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Endpoints or ideas not tested, each with the reason.",
+        },
+    ),
+)
+SUBMIT_VERDICT: Final = ToolSpec(
+    "submit_verdict",
+    "Give the verdict on the claim. The evidence must come from your own requests.",
+    _object(
+        verdict={"type": "string", "enum": ["confirmed", "refuted", "insufficient"]},
+        payload_evidence_id=_text(
+            "Your own capture of the claimed endpoint. Empty only for 'insufficient'."
+        ),
+        control_evidence_id=_text("Your own comparable control capture, or an empty string."),
+        proof_quote=_text(
+            "For 'confirmed', text copied exactly from your payload response and absent from "
+            "your control. Otherwise an empty string."
+        ),
+        reason=_text("What you observed and why it leads to this verdict."),
+    ),
+)
+
+HUNTER_TOOLS: Final = (HTTP_REQUEST, READ_EVIDENCE, RECORD_LEAD, REPORT_FINDING, FINISH)
+VERIFIER_TOOLS: Final = (HTTP_REQUEST, READ_EVIDENCE, SUBMIT_VERDICT)
+
+
+def arguments_of(call: ToolCall, spec: ToolSpec) -> dict[str, Any]:
+    """Validate a call against its own schema before anything acts on it."""
+    given = call.arguments
+    properties: dict[str, dict[str, Any]] = spec.input_schema["properties"]
+    if not isinstance(given, dict) or set(given) != set(properties):
+        raise ToolInputError(f"expected exactly these fields: {', '.join(properties)}")
+    for name, rule in properties.items():
+        value = given[name]
+        valid = {
+            "string": isinstance(value, str),
+            "integer": isinstance(value, int) and not isinstance(value, bool),
+            "array": isinstance(value, list) and all(isinstance(item, str) for item in value),
+        }[rule["type"]]
+        if not valid or ("enum" in rule and value not in rule["enum"]):
+            raise ToolInputError(f"field '{name}' is invalid")
+        if isinstance(value, str):
+            limit = _LENGTH_LIMITS.get(name, _DEFAULT_LENGTH_LIMIT)
+            if len(value) > limit or "\x00" in value:
+                raise ToolInputError(f"field '{name}' must be plain text up to {limit} characters")
+    return given
+
+
+def http_request(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+    try:
+        capture = gateway.send(
+            arguments["method"],
+            arguments["url"],
+            identity=arguments["identity"],
+            content_type=_CONTENT_TYPES[arguments["body_type"]],
+            body=arguments["body"],
+        )
+    except GatewayRefusedError as error:
+        help_text = _REFUSAL_HELP.get(error.code, "")
+        return ToolReply(f"not completed: {error.code}. {help_text}".strip(), is_error=True)
+    return ToolReply(_render(capture))
+
+
+def read_evidence(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+    capture = gateway.captures.get(arguments["evidence_id"])
+    if capture is None:
+        return ToolReply("no such evidence in this run", is_error=True)
+    needle = arguments["find"]
+    if needle:
+        return ToolReply(_matches(capture.body, needle))
+    offset = max(0, arguments["offset"])
+    chunk = capture.body[offset : offset + _MAXIMUM_READ_CHARACTERS]
+    return ToolReply(
+        f"characters {offset}-{offset + len(chunk)} of {len(capture.body)}\n"
+        f"<target_response>\n{chunk}\n</target_response>"
+    )
+
+
+def _matches(body: str, needle: str) -> str:
+    excerpts: list[str] = []
+    position = body.find(needle)
+    while position != -1 and len(excerpts) < _MAXIMUM_MATCHES:
+        start = max(0, position - _MATCH_CONTEXT)
+        excerpts.append(f"@{position}: {body[start : position + len(needle) + _MATCH_CONTEXT]}")
+        position = body.find(needle, position + len(needle))
+    if not excerpts:
+        return "no match in the body"
+    joined = "\n---\n".join(excerpts)
+    return f"<target_response>\n{joined}\n</target_response>"
+
+
+def _render(capture: Capture) -> str:
+    headers = "\n".join(f"{name}: {value}" for name, value in capture.headers)
+    preview = capture.body[:_PREVIEW_CHARACTERS]
+    more = (
+        f"\n[body cut at {len(preview)} of {len(capture.body)} characters; "
+        "use read_evidence for the rest]"
+        if len(preview) < len(capture.body)
+        else ""
+    )
+    sender = f" as {capture.identity}" if capture.identity else ""
+    note = f"note: {capture.note}\n" if capture.note else ""
+    return (
+        f"evidence_id: {capture.evidence_id}\n"
+        f"request: {capture.method} {capture.url}{sender}\n{note}"
+        f"<target_response>\nHTTP {capture.status_code}\n{headers}\n\n{preview}\n"
+        f"</target_response>{more}"
+    )
+
+
+__all__ = [
+    "FINISH",
+    "HTTP_REQUEST",
+    "HUNTER_TOOLS",
+    "READ_EVIDENCE",
+    "RECORD_LEAD",
+    "REPORT_FINDING",
+    "SUBMIT_VERDICT",
+    "VERIFIER_TOOLS",
+    "ToolInputError",
+    "arguments_of",
+    "http_request",
+    "read_evidence",
+]

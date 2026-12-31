@@ -124,6 +124,8 @@ On Windows, use `python -m venv .venv` and replace `.venv/bin/` with `.venv\Scri
 
 Try `vuln-proof-claw mission validate examples/engagement.yaml`: it prints the scope a file would authorise, without a database or network access. Creating and running missions needs a PostgreSQL database prepared with `python -m alembic upgrade head`; the Compose database is not exposed. A new mission stays pending until `mission resume`. In `mission run`, `--recon` turns on endpoint discovery and `--identities` adds the account comparison; `--help` lists the rest. See [Running missions](docs/AUTONOMOUS_MISSIONS.md).
 
+`mission hunt` lets a language model explore the target and then has every claim tested in a separate conversation. It sends the target's responses to a model provider and costs money, so it is a separate command with its own spending limit. See [Model-driven hunting](docs/HUNTER.md).
+
 <details>
 <summary>Common settings</summary>
 

@@ -398,10 +398,10 @@ def test_expired_approval_is_rejected_before_transport_and_not_consumed(
 
 
 def test_capture_contract_rejects_unsafe_method_and_headers() -> None:
-    with pytest.raises(DomainValidationError, match="GET and HEAD"):
+    with pytest.raises(DomainValidationError, match="GET, HEAD and POST"):
         HttpCaptureRequest(
             action_id=new_action_id(),
-            method=cast("Literal['GET', 'HEAD']", "POST"),
+            method=cast("Literal['GET', 'HEAD', 'POST']", "DELETE"),
             target="https://example.test/",
         )
     with pytest.raises(DomainValidationError, match="not allowed"):
@@ -411,6 +411,27 @@ def test_capture_contract_rejects_unsafe_method_and_headers() -> None:
             target="https://example.test/",
             headers=(("Authorization", "Bearer secret"),),
         )
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"method": "POST"}, "content type"),
+        ({"method": "POST", "content_type": "text/xml"}, "content type"),
+        (
+            {"method": "POST", "content_type": "application/json", "body": "x" * 16_385},
+            "exceeds limit",
+        ),
+        ({"method": "GET", "body": "x"}, "only a POST"),
+        ({"method": "GET", "content_type": "application/json"}, "only a POST"),
+        ({"method": "GET", "identity": "a\r\nb"}, "identity name"),
+    ],
+)
+def test_capture_contract_bounds_bodies_and_identities(
+    fields: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(DomainValidationError, match=message):
+        HttpCaptureRequest(action_id=new_action_id(), target="https://example.test/", **fields)
 
 
 class ExplodingTransport:

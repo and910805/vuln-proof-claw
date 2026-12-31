@@ -134,6 +134,19 @@ class PinnedHttpTransport:
         request: HttpCaptureRequest,
         limits: HttpCaptureLimits,
     ) -> HttpCaptureResponse:
+        if request.extension:
+            # Dropping a body or a session silently would record a request nobody sent.
+            raise CaptureTransportError("transport_is_read_only")
+        return self._exchange(request, limits, headers=request.headers)
+
+    def _exchange(
+        self,
+        request: HttpCaptureRequest,
+        limits: HttpCaptureLimits,
+        *,
+        headers: tuple[tuple[str, str], ...],
+    ) -> HttpCaptureResponse:
+        """Send with these exact headers, inside every boundary of this transport."""
         target = normalize_target(request.target)
         decision = evaluate_scope(target, self._scope, at=_utc_now())
         if not decision.allowed:
@@ -154,7 +167,8 @@ class PinnedHttpTransport:
                 connection.request(
                     request.method,
                     f"{target.path}?{request.query}" if request.query else target.path,
-                    headers=dict(request.headers),
+                    headers=dict(headers),
+                    **({"body": request.body.encode()} if request.method == "POST" else {}),
                 )
                 response = connection.getresponse()
                 declared_length = response.getheader("Content-Length")
@@ -165,7 +179,7 @@ class PinnedHttpTransport:
                 body = response.read(limits.max_response_bytes + 1)
                 if len(body) > limits.max_response_bytes:
                     raise CaptureTransportError("response_body_too_large")
-                headers = tuple((name, value) for name, value in response.getheaders())
+                received = tuple((name, value) for name, value in response.getheaders())
         except CaptureTransportError:
             raise
         except (OSError, ssl.SSLError, http.client.HTTPException) as error:
@@ -174,7 +188,7 @@ class PinnedHttpTransport:
             return HttpCaptureResponse(
                 status_code=response.status,
                 final_target=request.target,
-                headers=headers,
+                headers=received,
                 body=body,
                 duration_ms=max(0, round((time.monotonic() - started) * 1000)),
             )

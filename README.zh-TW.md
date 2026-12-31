@@ -124,6 +124,8 @@ Windows 請改用 `python -m venv .venv`，並把 `.venv/bin/` 換成 `.venv\Scr
 
 可以先試 `vuln-proof-claw mission validate examples/engagement.yaml`，它會印出這個檔案授權的範圍，不需要資料庫或網路。建立與執行任務需要一個已執行 `python -m alembic upgrade head` 的 PostgreSQL，而 Compose 的資料庫沒有對外開放。新任務會停在 pending，執行 `mission resume` 後才能開始。`mission run` 加上 `--recon` 會探索端點，加上 `--identities` 會比對帳號，其他選項見 `--help`。請見[執行自主任務](docs/AUTONOMOUS_MISSIONS.zh-TW.md)。
 
+`mission hunt` 讓語言模型探索標的，再用另一段獨立的對話檢驗每項主張。它會把標的的回應送到模型供應商，也會產生費用，所以是獨立的指令，並有自己的花費上限。請見[模型驅動的漏洞挖掘](docs/HUNTER.zh-TW.md)。
+
 <details>
 <summary>常用設定</summary>
 

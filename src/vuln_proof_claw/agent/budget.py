@@ -148,6 +148,22 @@ class BudgetGate:
             return BudgetDecision(allowed=False, reason="lead_token_budget_exhausted")
         return BudgetDecision(allowed=True, reason="within_budget")
 
+    def permits_daily_tokens(self, *, tokens: int, at: datetime) -> BudgetDecision:
+        """Check only the daily ceiling, for a run that is not working one lead.
+
+        A hunt explores a whole target, so the per-lead allowance does not describe it.
+        Its spending still lands in the same daily window as everything else.
+        """
+        if tokens < 0:
+            raise DomainValidationError("tokens must not be negative")
+        daily = BudgetWindow(
+            BudgetWindowKind.DAY.value, window_start(BudgetWindowKind.DAY, at), "llm"
+        )
+        used = self._ledger.usage(self._mission.id, daily).tokens
+        if used + tokens > self._mission.budget.llm_tokens_per_day:
+            return BudgetDecision(allowed=False, reason="daily_token_budget_exhausted")
+        return BudgetDecision(allowed=True, reason="within_budget")
+
     def record_tokens(self, *, tokens: int, lead_key: str, at: datetime) -> None:
         """Record consumed model tokens against the daily and per-lead budgets."""
         if tokens < 0:

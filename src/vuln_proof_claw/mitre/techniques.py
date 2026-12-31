@@ -85,6 +85,7 @@ ACTION_TECHNIQUES: Final = MappingProxyType(
         "restricted_shell": ("T1059.004",),
         "isolated_python": ("T1059.006",),
         "exploit_attempt": ("T1190",),
+        "api_post_request": ("T1190",),
         "password_test": ("T1110.001",),
         "file_upload": ("T1505.003",),
         "post_exploitation": ("T1082",),

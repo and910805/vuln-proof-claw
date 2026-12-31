@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import signal
 import ssl
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
@@ -29,6 +30,16 @@ from vuln_proof_claw.agent.controller import (
 )
 from vuln_proof_claw.agent.differential import IdentityRole
 from vuln_proof_claw.agent.executor import HttpCaptureExecutor
+from vuln_proof_claw.agent.hunter import (
+    DEFAULT_MODEL,
+    AnthropicModel,
+    Hunt,
+    HuntConfig,
+    HuntHaltedError,
+    HuntReport,
+    ModelCallError,
+)
+from vuln_proof_claw.agent.hunter.identities import HuntIdentities, IdentityTransport
 from vuln_proof_claw.agent.planner import DeterministicPlanner
 from vuln_proof_claw.agent.recon import SpaReconnaissance
 from vuln_proof_claw.agent.runner import MissionRunner, RunnerConfig
@@ -51,6 +62,7 @@ from vuln_proof_claw.config.identities import (
     IdentityDefinitionError,
     inspect_credentials,
     load_identity_bundle,
+    resolve_credentials,
 )
 from vuln_proof_claw.config.settings import load_settings
 from vuln_proof_claw.domain.autonomous import Mission, MissionBudget
@@ -69,9 +81,11 @@ from vuln_proof_claw.persistence.session import (
     create_engine_from_settings,
     create_session_factory,
 )
+from vuln_proof_claw.policy.scope import EngagementScope
 from vuln_proof_claw.reporting.bundle import verify_disclosure_bundle
 
 _SECONDS_PER_MINUTE = 60.0
+_INCOMPLETE_EXIT_CODE = 3
 
 app = typer.Typer(
     add_completion=False,
@@ -725,6 +739,159 @@ def mission_run_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named 
         typer.echo(f"last message: {report.last_error}")
     if report.stopped_because in {"fatal", "failure_limit"}:
         raise typer.Exit(code=1)
+
+
+@mission_app.command("hunt")
+def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named flags
+    mission_id: Annotated[str, typer.Argument(help="Mission identifier.")],
+    entry: Annotated[str, typer.Option("--entry", help="URL where the hunt starts.")],
+    preset: Annotated[
+        str | None,
+        typer.Option(
+            "--preset",
+            help="Approval preset used for exploit-shaped requests. Without one, they are "
+            "refused and only ordinary requests are sent. POST needs one that lists "
+            "api_post_request.",
+        ),
+    ] = None,
+    identities: Annotated[
+        Path | None,
+        typer.Option(
+            "--identities",
+            exists=True,
+            dir_okay=False,
+            readable=True,
+            help="Test accounts to log in with. Their credentials are never shown to the model.",
+        ),
+    ] = None,
+    model: Annotated[str, typer.Option("--model", help="Model that hunts.")] = DEFAULT_MODEL,
+    verifier_model: Annotated[
+        str | None,
+        typer.Option("--verifier-model", help="Model that tests claims. Defaults to --model."),
+    ] = None,
+    max_cost_usd: Annotated[
+        float,
+        typer.Option("--max-cost-usd", min=0.01, help="Model spending limit for this hunt."),
+    ] = 5.0,
+    max_turns: Annotated[
+        int, typer.Option("--max-turns", min=1, help="Model turns before the hunt is stopped.")
+    ] = 80,
+    fallback: Annotated[
+        bool,
+        typer.Option(
+            "--fallback/--no-fallback",
+            help="Let the provider answer with another model when the chosen one declines.",
+        ),
+    ] = True,
+    insecure_tls: Annotated[
+        bool,
+        typer.Option("--insecure-tls", help="Do not verify the target's TLS certificate."),
+    ] = False,
+    json_output: Annotated[
+        bool, typer.Option("--json", help="Emit the machine-readable hunt-v1 report.")
+    ] = False,
+) -> None:
+    """Let a model explore the target, then test each of its claims independently.
+
+    Responses from the target are sent to the model provider, with national ID and card
+    numbers masked. Exits 0 only when the hunt ran to its end and every claim was tested;
+    exits 3 when it was cut short, which must not be read as a clean result.
+    """
+    settings = load_settings()
+    configure_logging(
+        log_format=settings.logging.format, level=settings.logging.level, stream=sys.stderr
+    )
+    if insecure_tls:
+        typer.echo("[warning] TLS certificate verification is disabled", err=True)
+    engine = create_engine_from_settings(settings)
+    try:
+        with create_session_factory(engine)() as session:
+            scope = ScopeRepository(session).get(_engagement_of(session, mission_id))
+            if scope is None:
+                raise MissionControllerError("engagement_scope_unavailable")
+            tls = unverified_tls_context() if insecure_tls else None
+            accounts = _hunt_identities(identities, scope=scope, tls=tls)
+            hunter = AnthropicModel(model, allow_fallback=fallback)
+            report = Hunt(
+                session,
+                MissionId(mission_id),
+                IdentityTransport(scope, accounts, ssl_context=tls),
+                hunter,
+                HuntConfig(
+                    entry_url=entry,
+                    preset_id=preset,
+                    max_cost_usd=max_cost_usd,
+                    max_turns=max_turns,
+                ),
+                verifier_model=(
+                    AnthropicModel(verifier_model, allow_fallback=fallback)
+                    if verifier_model
+                    else None
+                ),
+                identities=accounts,
+                progress=lambda message: typer.echo(message, err=True),
+            ).run()
+    except (
+        ModelCallError,
+        HuntHaltedError,
+        MissionControllerError,
+        IdentityDefinitionError,
+    ) as error:
+        typer.echo(f"hunt not started: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    finally:
+        engine.dispose()
+    _print_hunt(report, json_output=json_output)
+    if not report.complete:
+        raise typer.Exit(code=_INCOMPLETE_EXIT_CODE)
+
+
+def _hunt_identities(
+    path: Path | None, *, scope: EngagementScope, tls: ssl.SSLContext | None
+) -> HuntIdentities | None:
+    """Load the accounts, refusing a set with a credential missing.
+
+    Unlike an unattended mission, a hunt costs money from the first turn, and one that
+    quietly ran without its accounts would look like a target with nothing to find.
+    """
+    if path is None:
+        return None
+    bundle = load_identity_bundle(path)
+    credentials, literals = resolve_credentials(bundle)
+    if not credentials:
+        raise IdentityDefinitionError("the identity file has no account that can log in")
+    if literals:
+        typer.echo(
+            f"[warning] credentials are written in the file for: {', '.join(literals)}", err=True
+        )
+    return HuntIdentities(scope, bundle, credentials, ssl_context=tls)
+
+
+def _print_hunt(report: HuntReport, *, json_output: bool) -> None:
+    document = report.as_document()
+    if json_output:
+        _emit(document, json_output=True)
+        return
+    typer.echo(f"result: {report.conclusion}")
+    for claim in report.claims:
+        verdict = claim.verdict.value if claim.verdict else "untested"
+        typer.echo(f"[{verdict}] [{claim.finding.severity.value}] {claim.finding.title}")
+        sender = claim.proof.payload.identity or "no login"
+        typer.echo(f"    {claim.proof.payload.method} {claim.proof.payload.url} ({sender})")
+        typer.echo(f"    evidence: {', '.join(claim.finding.evidence_ids)}")
+    for key in (
+        "requests_sent",
+        "refusals",
+        "leads_recorded",
+        "identities",
+        "logins",
+        "turns",
+        "cost_usd",
+        "models",
+    ):
+        typer.echo(f"{key}: {document[key]}")
+    if not report.usage.priced:
+        typer.echo("[note] this model has no known price; the cost is an upper estimate")
 
 
 def _mission_of(session: Session, mission_id: str) -> Mission:

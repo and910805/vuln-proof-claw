@@ -152,16 +152,9 @@ def load_authorized_http_capture(
         raise PersistedCaptureValidationError("capture_target_or_parameters_mismatch")
 
     metadata = _canonical_metadata(session, evidence_id)
-    expected_parameters: dict[str, object] = {
-        "headers": [list(item) for item in request.headers],
-        "method": request.method,
-        "target": request.target,
-    }
-    if request.query:
-        expected_parameters["query"] = request.query
     expected_decision = "valid_approval" if action.approval_id else "automatic_policy_allow"
     if (
-        metadata.get("normalized_parameters") != expected_parameters
+        metadata.get("normalized_parameters") != request.as_recorded()
         or metadata.get("scope_decision") != expected_decision
     ):
         raise PersistedCaptureValidationError("capture_metadata_mismatch")

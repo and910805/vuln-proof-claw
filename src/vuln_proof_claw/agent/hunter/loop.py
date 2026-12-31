@@ -1,0 +1,177 @@
+"""Drive one model conversation to a named ending.
+
+The ending matters as much as the findings. A refused, truncated, or unaffordable run
+produces the same empty list as a target with nothing wrong, so every way a run can stop
+has its own outcome and only one of them means the work was completed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Final, Protocol
+
+from vuln_proof_claw.agent.hunter.gateway import HuntHaltedError
+from vuln_proof_claw.agent.hunter.llm import (
+    ModelCallError,
+    ModelClient,
+    ModelTurn,
+    ToolCall,
+    ToolSpec,
+)
+
+_SCHEMA_RETRIES: Final = 2
+_CONTINUE_NUDGE: Final = (
+    "You stopped without ending the task. If the work is complete, call the tool that ends "
+    "it. Otherwise continue with your next tool call."
+)
+
+
+class Outcome(StrEnum):
+    """How a conversation ended. Only ``FINISHED`` means the work was completed."""
+
+    FINISHED = "finished"
+    REFUSED = "refused"
+    COST_EXHAUSTED = "cost_exhausted"
+    TOKENS_EXHAUSTED = "tokens_exhausted"
+    MAX_TURNS = "max_turns"
+    OUTPUT_TRUNCATED = "output_truncated"
+    SCHEMA_FAILED = "schema_failed"
+    ENDED_WITHOUT_FINISH = "ended_without_finish"
+    UNEXPECTED_STOP = "unexpected_stop"
+    API_ERROR = "api_error"
+    HALTED = "halted"
+    NO_REQUESTS = "no_requests"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolReply:
+    """The result of one tool call. ``ends`` closes the conversation."""
+
+    text: str
+    is_error: bool = False
+    ends: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LoopResult:
+    outcome: Outcome
+    turns: int
+    detail: str = ""
+
+
+class SpendingMeter(Protocol):
+    """Decides whether another call is affordable, and records what it cost."""
+
+    def refusal(self, *, prompt_estimate: int, max_output: int) -> Outcome | None: ...
+
+    def record(self, turn: ModelTurn) -> None: ...
+
+    def remaining(self) -> str: ...
+
+
+def run_loop(  # noqa: PLR0911, PLR0912, PLR0913 - one return per named ending
+    model: ModelClient,
+    *,
+    system: str,
+    tools: Sequence[ToolSpec],
+    opening: str,
+    handle: Callable[[ToolCall], ToolReply],
+    meter: SpendingMeter,
+    max_turns: int,
+    require_live: Callable[[], object],
+) -> LoopResult:
+    """Run until the model ends the task or something else ends it first.
+
+    The conversation only ever grows. Rewriting earlier turns would invalidate the
+    prompt cache on every call, which is what makes long agent runs expensive, and
+    would break reasoning blocks that are bound to the text before them.
+    """
+    messages: list[dict[str, Any]] = [{"role": "user", "content": opening}]
+    prompt_estimate = _estimate(system, opening)
+    schema_failures = 0
+    nudged = False
+    for turn_index in range(1, max_turns + 1):
+        try:
+            require_live()
+        except HuntHaltedError as error:
+            return LoopResult(Outcome.HALTED, turn_index - 1, error.code)
+        blocked = meter.refusal(
+            prompt_estimate=prompt_estimate, max_output=model.max_output_tokens
+        )
+        if blocked is not None:
+            return LoopResult(blocked, turn_index - 1)
+        try:
+            turn = model.complete(system=system, tools=tools, messages=messages)
+        except ModelCallError as error:
+            return LoopResult(Outcome.API_ERROR, turn_index - 1, str(error))
+        meter.record(turn)
+        prompt_estimate = turn.usage.prompt_tokens + turn.usage.output_tokens
+
+        match turn.stop_reason:
+            case "tool_use":
+                nudged = False
+                messages.append({"role": "assistant", "content": turn.content})
+                try:
+                    results, ended = _answer(turn.tool_calls, handle)
+                except HuntHaltedError as error:
+                    return LoopResult(Outcome.HALTED, turn_index, error.code)
+                if ended:
+                    return LoopResult(Outcome.FINISHED, turn_index)
+                note = f"[{max_turns - turn_index} turns left; {meter.remaining()}]"
+                messages.append(
+                    {"role": "user", "content": [*results, {"type": "text", "text": note}]}
+                )
+                prompt_estimate += _estimate(*(str(item["content"]) for item in results))
+            case "end_turn":
+                if nudged:
+                    return LoopResult(Outcome.ENDED_WITHOUT_FINISH, turn_index)
+                nudged = True
+                if turn.content:
+                    messages.append({"role": "assistant", "content": turn.content})
+                messages.append({"role": "user", "content": _CONTINUE_NUDGE})
+            case "pause_turn":
+                messages.append({"role": "assistant", "content": turn.content})
+            case "schema_enforcement_failed":
+                # Nothing from this response may be used, so the same request is resent.
+                schema_failures += 1
+                if schema_failures > _SCHEMA_RETRIES:
+                    return LoopResult(Outcome.SCHEMA_FAILED, turn_index)
+            case "refusal":
+                return LoopResult(
+                    Outcome.REFUSED, turn_index, turn.refusal_category or "unspecified"
+                )
+            case "max_tokens" | "model_context_window_exceeded":
+                return LoopResult(Outcome.OUTPUT_TRUNCATED, turn_index, turn.stop_reason)
+            case other:
+                return LoopResult(Outcome.UNEXPECTED_STOP, turn_index, other)
+    return LoopResult(Outcome.MAX_TURNS, max_turns)
+
+
+def _answer(
+    calls: Sequence[ToolCall], handle: Callable[[ToolCall], ToolReply]
+) -> tuple[list[dict[str, Any]], bool]:
+    """Run every call in order and return all results together."""
+    results: list[dict[str, Any]] = []
+    ended = False
+    for call in calls:
+        reply = handle(call)
+        ended = ended or reply.ends
+        results.append(
+            {
+                "type": "tool_result",
+                "tool_use_id": call.id,
+                "content": reply.text,
+                "is_error": reply.is_error,
+            }
+        )
+    return results, ended
+
+
+def _estimate(*texts: str) -> int:
+    """Estimate tokens on the high side; Chinese text runs close to one per character."""
+    return sum(len(text) for text in texts) // 2
+
+
+__all__ = ["LoopResult", "Outcome", "SpendingMeter", "ToolReply", "run_loop"]

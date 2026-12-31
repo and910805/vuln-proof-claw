@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import MutableMapping
-from typing import Any, Literal, cast
+from typing import Any, Literal, TextIO, cast
 
 import structlog
 from structlog.contextvars import bind_contextvars, clear_contextvars, merge_contextvars
@@ -28,8 +28,13 @@ def configure_logging(
     *,
     log_format: Literal["human", "json"] = "human",
     level: str = "INFO",
+    stream: TextIO | None = None,
 ) -> None:
-    """Configure standard-library and structlog output for the process."""
+    """Configure standard-library and structlog output for the process.
+
+    Commands whose standard output is a document pass ``sys.stderr`` as ``stream``, so that
+    a log line can never land inside it.
+    """
     numeric_level = logging.getLevelNamesMapping().get(level.upper())
     if numeric_level is None:
         msg = f"unsupported log level: {level}"
@@ -49,7 +54,9 @@ def configure_logging(
     else:
         renderer = structlog.dev.ConsoleRenderer(colors=False)
 
-    logging.basicConfig(format="%(message)s", level=numeric_level, stream=sys.stdout, force=True)
+    logging.basicConfig(
+        format="%(message)s", level=numeric_level, stream=stream or sys.stdout, force=True
+    )
     structlog.configure(
         processors=[*shared_processors, renderer],
         wrapper_class=structlog.make_filtering_bound_logger(numeric_level),

@@ -9,6 +9,7 @@
 - [Web 控制台](WEB_UI.zh-TW.md)
 - [網址評估](PASSIVE_ASSESSMENT.zh-TW.md)
 - [執行自主任務](AUTONOMOUS_MISSIONS.zh-TW.md)
+- [模型驅動的漏洞挖掘](HUNTER.zh-TW.md)
 - [Codex 與 Claude Code MCP 設定](MCP_SETUP.zh-TW.md)
 - [身分驗證與批准](AUTH_AND_APPROVALS.zh-TW.md)
 - [控制平面工作流程 API](WORKFLOW_API.zh-TW.md)

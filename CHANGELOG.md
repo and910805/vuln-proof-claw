@@ -27,6 +27,13 @@ Notable changes are documented here. The format follows Keep a Changelog concept
 - Added `HttpCaptureExecutor`, wiring the autonomous loop to the existing evidence-capture
   path so a cycle produces hash-chained evidence and a recorded observation.
 - Added Alembic revision `0010_autonomous_missions`.
+- Added `mission hunt`: a language model explores the target through the existing scope,
+  policy, approval, budget, and evidence controls, and an independent verifier tests each
+  claim with its own requests. Claims are checked by code before they are stored, and a
+  run that was cut short is never reported as clean. It can act as supplied test accounts
+  and send `POST` under a separate approval type, `api_post_request`; the credentials are
+  never shown to the model or stored. Needs `vuln-proof-claw[ai]`. See
+  `docs/HUNTER.md`.
 
 ### Security
 

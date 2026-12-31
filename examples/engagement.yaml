@@ -15,7 +15,7 @@ project: Example Inc
 
 # The authorization window. The scope engine refuses every target outside it.
 starts_at: 2026-10-01T00:00:00Z
-ends_at: 2026-12-31T00:00:00Z
+ends_at: 2027-12-31T00:00:00Z
 
 scope:
   # "*.example.com" matches strict subdomains only. The apex must be listed

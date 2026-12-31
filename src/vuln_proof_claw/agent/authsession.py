@@ -372,6 +372,24 @@ class IdentitySessions:
         state = self._sessions.get(identity)
         return state.header() if state is not None else ()
 
+    def keep_current(self, identity: str, headers: tuple[tuple[str, str], ...]) -> None:
+        """Follow a session cookie that the target replaced in a response."""
+        state = self._sessions.get(identity)
+        if state is not None and state.cookies:
+            state.absorb(headers, keep=tuple(state.cookies))
+
+    def secrets(self) -> tuple[str, ...]:
+        """Return every value that must be masked before a response is stored.
+
+        For masking only. Longest first, so a value contained in another is not masked
+        out of the middle of it.
+        """
+        values = {item.password.get_secret_value() for item in self.credentials.values()}
+        for state in self._sessions.values():
+            values.update(state.cookies.values())
+            values.add(state.token or "")
+        return tuple(sorted(values - {""}, key=len, reverse=True))
+
     def authenticated_identities(self) -> tuple[str, ...]:
         """Return the identities that currently hold a session."""
         return tuple(sorted(name for name, state in self._sessions.items() if state.authenticated))

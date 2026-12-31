@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 
 from vuln_proof_claw.evidence.canonical import canonical_json
 
@@ -13,6 +14,7 @@ def http_parameter_digest(
     target: str,
     headers: tuple[tuple[str, str], ...],
     query: str = "",
+    extension: Mapping[str, str] | None = None,
 ) -> str:
     """Bind one canonical target to the exact passive HTTP request parameters.
 
@@ -22,6 +24,10 @@ def http_parameter_digest(
 
     When a query is present it is part of the binding: approving one query does not
     approve another against the same path.
+
+    ``extension`` carries what a plain read does not have: a body, its content type, and
+    the name of the identity it is sent as. It is bound the same way, so an approval for
+    one body or one account is not an approval for another.
     """
     protected: dict[str, object] = {
         "headers": [list(item) for item in headers],
@@ -30,4 +36,6 @@ def http_parameter_digest(
     }
     if query:
         protected["query"] = query
+    if extension:
+        protected.update(extension)
     return hashlib.sha256(canonical_json(protected)).hexdigest()

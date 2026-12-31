@@ -1,0 +1,415 @@
+"""A real local target and a scripted model.
+
+Requests, policy, approvals, and evidence are genuine in these tests: they go over a
+socket to the server below. Only the model is replaced, by a script of its turns.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from sqlalchemy.orm import Session
+
+from tests.agent.support import seed_mission
+from vuln_proof_claw.agent.hunter.gateway import TargetGateway
+from vuln_proof_claw.agent.hunter.hunt import Hunt, HuntConfig
+from vuln_proof_claw.agent.hunter.identities import HuntIdentities, IdentityTransport
+from vuln_proof_claw.agent.hunter.llm import (
+    ModelCallError,
+    ModelTurn,
+    ToolCall,
+    ToolSpec,
+    priced_usage,
+)
+from vuln_proof_claw.config.identities import IdentityBundle, resolve_credentials
+from vuln_proof_claw.domain.autonomous import Mission, MissionBudget
+from vuln_proof_claw.domain.enums import RiskLevel
+from vuln_proof_claw.domain.identifiers import EngagementId, ProjectId, new_identifier
+from vuln_proof_claw.domain.models import Engagement, Project
+from vuln_proof_claw.persistence.models import ApprovalPresetRecord
+from vuln_proof_claw.persistence.repositories import (
+    EngagementRepository,
+    ProjectRepository,
+    ScopeRepository,
+)
+from vuln_proof_claw.policy.scope import EngagementScope
+
+#: A checksum-valid number from the scheme's own published example.
+EXAMPLE_ID = "A123456789"
+MODEL_NAME = "claude-opus-5-6"
+_EVIDENCE_ID = re.compile(r"evidence_id: (\S+)")
+
+
+#: The lab's accounts. Test values that exist only inside the server below.
+PASSWORDS = {"alice": "alice-lab-value", "bob": "bob-lab-value"}
+
+
+class _Lab(BaseHTTPRequestHandler):
+    def _user(self) -> str | None:
+        found = re.search(r"sid=([\w-]+)", self.headers.get("Cookie", ""))
+        sessions: dict[str, str] = self.server.sessions  # type: ignore[attr-defined]
+        return sessions.get(found.group(1)) if found else None
+
+    def _reply(self, status: int, body: str, *headers: tuple[str, str]) -> None:
+        payload = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self) -> None:
+        text = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+        self.server.posted.append((self.path, text))  # type: ignore[attr-defined]
+        if self.path == "/login":
+            given = json.loads(text)
+            if PASSWORDS.get(given["user"]) != given["pass"]:
+                self._reply(403, "denied")
+                return
+            token = f"sess-{new_identifier()}"
+            self.server.sessions[token] = given["user"]  # type: ignore[attr-defined]
+            self._reply(200, "welcome", ("Set-Cookie", f"sid={token}; Path=/; HttpOnly"))
+        elif self.path == "/api/find":
+            self._reply(200, f"found for {self._user() or 'guest'}: {text}")
+        else:
+            self._reply(401, "log in first")
+
+    def _account(self, path: str) -> bool:
+        """Answer the pages that need a session. Return whether this was one."""
+        user = self._user()
+        if path.startswith("/api/private/"):
+            # The weakness: any account may read any other account's object.
+            owner = path.rsplit("/", 1)[1]
+            if user is None:
+                self._reply(401, "log in first")
+            else:
+                self._reply(200, f"private note of {owner}")
+        elif path == "/whoami":
+            cookie = self.headers.get("Cookie", "")
+            fresh = f"sess-{new_identifier()}"
+            if user is not None:
+                self.server.sessions[fresh] = user  # type: ignore[attr-defined]
+            secret = PASSWORDS.get(user or "", "")
+            self._reply(
+                200,
+                f"user={user} cookie={cookie} password={secret} jwt=eyJhbGciOiJI.eyJzdWIiOiIx."
+                "c2lnbmF0dXJlLXZhbHVlLTAx",
+                ("Set-Cookie", f"sid={fresh}; Path=/"),
+            )
+        elif path == "/admin":
+            self._reply(401, "administrators only")
+        elif path == "/home":
+            if user is None:
+                self._reply(302, "", ("Location", "/login"))
+            else:
+                self._reply(200, f"home of {user}")
+        else:
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        parts = urlsplit(self.path)
+        query = parse_qs(parts.query)
+        self.server.seen.append(self.path)  # type: ignore[attr-defined]
+        if self._account(parts.path):
+            return
+        status, body = 200, "<html><title>Shop</title><a href='/api/orders?id=1'></a></html>"
+        if parts.path == "/api/orders":
+            owner = {"1": "alice", "2": "bob"}.get(query.get("id", [""])[0], "nobody")
+            body = f'{{"owner": "{owner}", "national_id": "{EXAMPLE_ID}"}}'
+        elif parts.path == "/search":
+            term = query.get("q", [""])[0]
+            broken = "'" in term
+            status = 500 if broken else 200
+            body = f"SQL syntax error near {term}" if broken else "no results"
+        self._reply(status, body)
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        return
+
+
+class Lab:
+    def __init__(self, server: ThreadingHTTPServer) -> None:
+        self.port = server.server_port
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.seen: list[str] = server.seen  # type: ignore[attr-defined]
+        self.posted: list[tuple[str, str]] = server.posted  # type: ignore[attr-defined]
+        self.sessions: dict[str, str] = server.sessions  # type: ignore[attr-defined]
+
+
+@contextmanager
+def running_lab() -> Generator[Lab, None, None]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Lab)
+    server.seen = []  # type: ignore[attr-defined]
+    server.posted = []  # type: ignore[attr-defined]
+    server.sessions = {}  # type: ignore[attr-defined]
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield Lab(server)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class Clock:
+    """Real time by default; ``sleep`` moves it forward instead of waiting."""
+
+    def __init__(self) -> None:
+        self.offset = timedelta()
+        self.slept = 0.0
+
+    def now(self) -> datetime:
+        return datetime.now(UTC) + self.offset
+
+    def sleep(self, seconds: float) -> None:
+        self.slept += seconds
+        self.offset += timedelta(seconds=seconds)
+
+
+class World:
+    """A mission authorised against the local lab."""
+
+    def __init__(
+        self,
+        session: Session,
+        lab: Lab,
+        *,
+        maximum_risk: RiskLevel = RiskLevel.L2,
+        budget: MissionBudget | None = None,
+    ) -> None:
+        self.session = session
+        self.lab = lab
+        self.clock = Clock()
+        now = datetime.now(UTC)
+        start, end = now - timedelta(days=1), now + timedelta(days=1)
+        project = Project(name="Lab", created_at=start)
+        ProjectRepository(session).add(project)
+        engagement = Engagement(
+            project_id=ProjectId(project.id),
+            name="lab",
+            starts_at=start,
+            ends_at=end,
+            maximum_risk=maximum_risk,
+            auto_execute_l1=True,
+            created_at=start,
+        )
+        EngagementRepository(session).add(engagement)
+        self.engagement_id = EngagementId(engagement.id)
+        self.scope = EngagementScope.create(
+            allowed_cidrs=("127.0.0.1/32",),
+            allowed_ports=(lab.port,),
+            allowed_schemes=("http",),
+            allowed_paths=("/",),
+            valid_from=start,
+            valid_until=end,
+        )
+        ScopeRepository(session).add(self.engagement_id, self.scope)
+        self.mission: Mission = seed_mission(
+            session,
+            self.engagement_id,
+            created_at=start,
+            budget=budget or MissionBudget(requests_per_minute_per_domain=100),
+        )
+        session.commit()
+
+    def preset(
+        self,
+        *,
+        prefix: str = "/",
+        maximum_risk: str = "L2",
+        actions: tuple[str, ...] = ("exploit_attempt",),
+    ) -> str:
+        identifier = new_identifier()
+        self.session.add(
+            ApprovalPresetRecord(
+                id=identifier,
+                engagement_id=self.engagement_id,
+                name=f"lab-{identifier}",
+                action_types=list(actions),
+                target_prefixes=[f"{self.lab.base}{prefix}"],
+                maximum_risk=maximum_risk,
+                approval_ttl_seconds=300,
+                enabled=True,
+                created_by="approver@example.com",
+                created_at=datetime.now(UTC),
+            )
+        )
+        self.session.commit()
+        return identifier
+
+    def identities(self, **passwords: str) -> HuntIdentities:
+        accounts = {**PASSWORDS, **passwords}
+        bundle = IdentityBundle.model_validate(
+            {
+                "base_url": self.lab.base,
+                "login": {
+                    "path": "/login",
+                    "body": '{"user": "{username}", "pass": "{password}"}',
+                    "session_cookies": ["sid"],
+                },
+                "identities": [
+                    {
+                        "name": name,
+                        "credentials": {"username": name, "password": value},
+                        "owns": [f"/api/private/{name}"],
+                    }
+                    for name, value in accounts.items()
+                ],
+            }
+        )
+        return HuntIdentities(self.scope, bundle, resolve_credentials(bundle)[0])
+
+    def gateway(
+        self, *, preset_id: str | None = None, identities: HuntIdentities | None = None
+    ) -> TargetGateway:
+        return TargetGateway(
+            self.session,
+            self.mission.id,
+            IdentityTransport(self.scope, identities),
+            run_id=new_identifier(),
+            role="test",
+            preset_id=preset_id,
+            identities=identities,
+            clock=self.clock.now,
+            sleep=self.clock.sleep,
+        )
+
+    def hunt(
+        self,
+        model: ScriptedModel,
+        *,
+        verifier: ScriptedModel | None = None,
+        identities: HuntIdentities | None = None,
+        **config: Any,
+    ) -> Hunt:
+        return Hunt(
+            self.session,
+            self.mission.id,
+            IdentityTransport(self.scope, identities),
+            model,
+            HuntConfig(entry_url=self.lab.base, **config),
+            verifier_model=verifier,
+            identities=identities,
+            clock=self.clock.now,
+            sleep=self.clock.sleep,
+        )
+
+
+#: One scripted turn: given the evidence IDs seen so far, what the model does.
+Step = Callable[[list[str]], ModelTurn]
+
+
+def _turn(stop_reason: str, calls: tuple[ToolCall, ...] = (), **extra: Any) -> ModelTurn:
+    return ModelTurn(
+        stop_reason=stop_reason,
+        content=[{"type": "tool_use", "id": call.id, "name": call.name} for call in calls],
+        tool_calls=calls,
+        usage=priced_usage(
+            MODEL_NAME, input_tokens=10, cache_write=20, cache_read=1000, output_tokens=30
+        ),
+        model=MODEL_NAME,
+        **extra,
+    )
+
+
+def call(name: str, **arguments: Any) -> Step:
+    """Call one tool. A callable argument is given the evidence IDs seen so far."""
+
+    def step(seen: list[str]) -> ModelTurn:
+        resolved = {
+            key: value(seen) if callable(value) else value for key, value in arguments.items()
+        }
+        return _turn("tool_use", (ToolCall(new_identifier(), name, resolved),))
+
+    return step
+
+
+def get(url: str, identity: str = "") -> Step:
+    return call(
+        "http_request", method="GET", url=url, identity=identity, body_type="none", body=""
+    )
+
+
+def stop(reason: str, **extra: Any) -> Step:
+    return lambda _seen: _turn(reason, **extra)
+
+
+def fail(message: str) -> Step:
+    def step(_seen: list[str]) -> ModelTurn:
+        raise ModelCallError(message)
+
+    return step
+
+
+def finish() -> Step:
+    return call("finish", summary="done", untested=[])
+
+
+def report(payload: int, control: int | None, quote: str, **overrides: Any) -> Step:
+    """Report a finding citing the evidence at these positions."""
+    fields: dict[str, Any] = {
+        "title": "Orders are readable by anyone",
+        "vulnerability_class": "IDOR",
+        "cwe_id": "CWE-639",
+        "severity": "high",
+        "payload_evidence_id": lambda seen: seen[payload],
+        "control_evidence_id": "" if control is None else (lambda seen: seen[control]),
+        "proof_quote": quote,
+        "impact": "Reads other customers' orders.",
+        "remediation": "Check ownership.",
+    }
+    return call("report_finding", **{**fields, **overrides})
+
+
+def verdict(value: str, payload: int | None, control: int | None, quote: str = "") -> Step:
+    return call(
+        "submit_verdict",
+        verdict=value,
+        payload_evidence_id="" if payload is None else (lambda seen: seen[payload]),
+        control_evidence_id="" if control is None else (lambda seen: seen[control]),
+        proof_quote=quote,
+        reason="observed",
+    )
+
+
+class ScriptedModel:
+    """Plays its steps in order and keeps every conversation it was shown."""
+
+    max_output_tokens = 1_000
+
+    def __init__(self, *steps: Step, model: str = MODEL_NAME) -> None:
+        self.model = model
+        self._steps = list(steps)
+        self.requests: list[list[dict[str, Any]]] = []
+
+    def complete(
+        self, *, system: str, tools: Sequence[ToolSpec], messages: Sequence[dict[str, Any]]
+    ) -> ModelTurn:
+        assert system
+        assert tools
+        self.requests.append(list(messages))
+        if not self._steps:
+            raise AssertionError("the script has no more turns")
+        return self._steps.pop(0)(_EVIDENCE_ID.findall(str(self.transcript())))
+
+    def transcript(self) -> str:
+        """Return the tool results of the latest conversation, unescaped."""
+        texts: list[str] = []
+        for message in self.requests[-1]:
+            content = message["content"]
+            if isinstance(content, str):
+                texts.append(content)
+            else:
+                texts += [str(item.get("content", item.get("text", ""))) for item in content]
+        return "\n".join(texts)

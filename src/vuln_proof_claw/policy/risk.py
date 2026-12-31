@@ -32,6 +32,9 @@ ACTION_RISK_LEVELS: Final = MappingProxyType(
         "restricted_shell": RiskLevel.L2,
         "isolated_python": RiskLevel.L2,
         "exploit_attempt": RiskLevel.L2,
+        # Its own type, so that an approval preset written for exploit attempts when
+        # only GET existed does not silently start covering POST.
+        "api_post_request": RiskLevel.L2,
         "password_test": RiskLevel.L2,
         "file_upload": RiskLevel.L2,
         "post_exploitation": RiskLevel.L3,
