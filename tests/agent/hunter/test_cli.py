@@ -38,7 +38,7 @@ def _hunt(world: World, monkeypatch: pytest.MonkeyPatch, *steps: Step) -> tuple[
 
 
 def test_completed_hunt_exits_zero(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    code, output = _hunt(world, monkeypatch, get(world.lab.base), finish())
+    code, output = _hunt(world, monkeypatch, get(world.lab.base), finish(), finish())
 
     assert code == 0
     document = json.loads(output)

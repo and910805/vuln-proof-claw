@@ -35,6 +35,11 @@ Notable changes are documented here. The format follows Keep a Changelog concept
   never shown to the model or stored. It can add request headers and, with `--browser`,
   open pages in Chromium that can read but not write. Needs `vuln-proof-claw[ai]`. See
   `docs/HUNTER.md`.
+- `mission hunt` can send `PATCH` under its own approval type, `api_patch_request`, which no
+  existing preset covers, and can send 2 to 10 requests at the same moment to test limits. A
+  claim can name the requests it depends on. Before a hunt may end, code lists what the target
+  showed and the model never requested, and the report keeps what is left. `--no-source`
+  refuses requests that read the application's own files.
 
 ### Security
 

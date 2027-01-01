@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Lock, Thread
 from time import sleep
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -81,10 +81,34 @@ class _Lab(BaseHTTPRequestHandler):
             token = f"sess-{new_identifier()}"
             self.server.sessions[token] = given["user"]  # type: ignore[attr-defined]
             self._reply(200, "welcome", ("Set-Cookie", f"sid={token}; Path=/; HttpOnly"))
+        elif self.path == "/api/coupon":
+            self._redeem(text)
         elif self.path == "/api/find":
             self._reply(200, f"found for {self._user() or 'guest'}: {text}")
         else:
             self._reply(401, "log in first")
+
+    def _redeem(self, text: str) -> None:
+        """Redeem one coupon per body, with a gap between the check and the write."""
+        server: Any = self.server
+        with server.lock:
+            server.at_once += 1
+            server.most_at_once = max(server.most_at_once, server.at_once)
+            used = text in server.redeemed
+        # Overlapping requests all get past the check before any of them writes.
+        sleep(0.3)
+        with server.lock:
+            server.redeemed.add(text)
+            server.at_once -= 1
+        self._reply(200, "already used" if used else "coupon redeemed")
+
+    def do_PATCH(self) -> None:
+        text = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+        server: Any = self.server
+        server.patched.append(text)
+        # The weakness: every field is written, whoever sends it.
+        server.profile.update(json.loads(text))
+        self._reply(200, "saved")
 
     def _account(self, path: str) -> bool:
         """Answer the pages that need a session. Return whether this was one."""
@@ -130,6 +154,8 @@ class _Lab(BaseHTTPRequestHandler):
         if parts.path == "/api/orders":
             owner = {"1": "alice", "2": "bob"}.get(query.get("id", [""])[0], "nobody")
             body = f'{{"owner": "{owner}", "national_id": "{EXAMPLE_ID}"}}'
+        elif parts.path == "/api/profile":
+            body = f"role={self.server.profile['role']}"  # type: ignore[attr-defined]
         elif parts.path == "/xss":
             body = f"<title>x</title><p>{query.get('q', [''])[0]}</p>"
         elif parts.path == "/app":
@@ -172,6 +198,12 @@ class Lab:
         self.headers_seen: list[dict[str, str]] = server.headers_seen  # type: ignore[attr-defined]
         self.posted: list[tuple[str, str]] = server.posted  # type: ignore[attr-defined]
         self.sessions: dict[str, str] = server.sessions  # type: ignore[attr-defined]
+        self.patched: list[str] = server.patched  # type: ignore[attr-defined]
+        self._server: Any = server
+
+    @property
+    def most_at_once(self) -> int:
+        return int(self._server.most_at_once)
 
 
 @contextmanager
@@ -181,6 +213,11 @@ def running_lab() -> Generator[Lab, None, None]:
     server.headers_seen = []  # type: ignore[attr-defined]
     server.posted = []  # type: ignore[attr-defined]
     server.sessions = {}  # type: ignore[attr-defined]
+    server.patched = []  # type: ignore[attr-defined]
+    server.profile = {"role": "user"}  # type: ignore[attr-defined]
+    server.lock = Lock()  # type: ignore[attr-defined]
+    server.redeemed = set()  # type: ignore[attr-defined]
+    server.at_once = server.most_at_once = 0  # type: ignore[attr-defined]
     thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
@@ -304,6 +341,7 @@ class World:
         preset_id: str | None = None,
         identities: HuntIdentities | None = None,
         browser: PageBrowser | None = None,
+        refuse_source: bool = False,
     ) -> TargetGateway:
         return TargetGateway(
             self.session,
@@ -311,6 +349,7 @@ class World:
             IdentityTransport(self.scope, identities),
             run_id=new_identifier(),
             role="test",
+            refuse_source=refuse_source,
             preset_id=preset_id,
             identities=identities,
             browser=browser,
@@ -332,7 +371,7 @@ class World:
             self.mission.id,
             IdentityTransport(self.scope, identities),
             model,
-            HuntConfig(entry_url=self.lab.base, **config),
+            HuntConfig(entry_url=self.lab.base, **{"coverage_checks": 0, **config}),
             verifier_model=verifier,
             identities=identities,
             browser=browser,
@@ -366,6 +405,15 @@ def call(name: str, **arguments: Any) -> Step:
             key: value(seen) if callable(value) else value for key, value in arguments.items()
         }
         return _turn("tool_use", (ToolCall(new_identifier(), name, resolved),))
+
+    return step
+
+
+def cut_off(*steps: Step) -> Step:
+    """Make the calls of these steps in one reply that ran out of room."""
+
+    def step(seen: list[str]) -> ModelTurn:
+        return _turn("max_tokens", tuple(made for item in steps for made in item(seen).tool_calls))
 
     return step
 
@@ -406,6 +454,7 @@ def report(payload: int, control: int | None, quote: str, **overrides: Any) -> S
         "severity": "high",
         "payload_evidence_id": lambda seen: seen[payload],
         "control_evidence_id": "" if control is None else (lambda seen: seen[control]),
+        "setup_evidence_ids": [],
         "proof_quote": quote,
         "impact": "Reads other customers' orders.",
         "remediation": "Check ownership.",

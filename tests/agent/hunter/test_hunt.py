@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from tests.agent.hunter.support import (
     Step,
     World,
     call,
+    cut_off,
     fail,
     finish,
     get,
@@ -188,7 +190,7 @@ def test_conversation_only_grows(world: World) -> None:
     ("steps", "outcome", "detail"),
     [
         ([stop("refusal", refusal_category="cyber")], Outcome.REFUSED, "cyber"),
-        ([stop("max_tokens")], Outcome.OUTPUT_TRUNCATED, "max_tokens"),
+        ([stop("max_tokens")] * 3, Outcome.OUTPUT_TRUNCATED, "max_tokens"),
         ([stop("end_turn"), stop("end_turn")], Outcome.ENDED_WITHOUT_FINISH, ""),
         ([stop("schema_enforcement_failed")] * 3, Outcome.SCHEMA_FAILED, ""),
         ([fail("AuthenticationError:401")], Outcome.API_ERROR, "AuthenticationError:401"),
@@ -204,6 +206,29 @@ def test_every_early_ending_is_named_and_never_reads_as_clean(
     assert (result.outcome, result.detail) == (outcome, detail)
     assert not result.complete
     assert "says nothing about the target" in result.conclusion
+
+
+def test_a_reply_that_is_cut_off_keeps_the_calls_that_arrived(world: World) -> None:
+    first, second = get(_orders(world, 1)), get(_orders(world, 2))
+    hunter = ScriptedModel(
+        cut_off(first, second),
+        second,
+        cut_off(report(1, 0, '"owner": "bob"'), finish()),
+        finish(),
+    )
+
+    result = world.hunt(hunter, verifier=ScriptedModel(verdict("insufficient", None, None))).run()
+
+    # The last call of a cut-off reply is never used, not even one that looks complete.
+    assert result.requests_sent == 2
+    assert result.outcome is Outcome.FINISHED
+    assert len(result.claims) == 1
+    assert "was cut off" in hunter.transcript()
+    sent = hunter.requests[-1]
+    for asked, answered in pairwise(sent):
+        if asked["role"] == "assistant":
+            replies = [item["tool_use_id"] for item in answered["content"] if "tool_use_id" in item]
+            assert replies == [item["id"] for item in asked["content"]]
 
 
 def test_turn_limit_is_named(world: World) -> None:

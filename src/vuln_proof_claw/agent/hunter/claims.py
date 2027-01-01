@@ -18,6 +18,7 @@ from urllib.parse import unquote_plus, urlsplit
 
 from vuln_proof_claw.agent.hunter.gateway import Capture
 from vuln_proof_claw.domain.enums import FindingSeverity
+from vuln_proof_claw.execution.http_capture import BODY_METHODS
 
 _MINIMUM_QUOTE_LENGTH: Final = 6
 #: Headers that differ between any two responses, so quoting one proves nothing.
@@ -59,6 +60,11 @@ def provable_text(capture: Capture) -> str:
     return "\n".join([*lines, "", capture.body])
 
 
+def same_kind(first: Capture, second: Capture) -> bool:
+    """Return whether both only read, or both write with the same method."""
+    return first.method == second.method or not {first.method, second.method} & BODY_METHODS
+
+
 def comparable(first: Capture, second: Capture) -> bool:
     """Return whether two requests differ little enough to be a payload and its control.
 
@@ -66,7 +72,7 @@ def comparable(first: Capture, second: Capture) -> bool:
     looser would let any two different pages count as a comparison. The two may be sent as
     different accounts, which is what an access control comparison is.
     """
-    if (first.method == "POST") != (second.method == "POST") or first.view != second.view:
+    if not same_kind(first, second) or first.view != second.view:
         return False
     left, right = urlsplit(first.target), urlsplit(second.target)
     if (left.scheme, left.netloc) != (right.scheme, right.netloc):
@@ -128,4 +134,4 @@ def check_proof(
     return Proof(payload, control, quote)
 
 
-__all__ = ["ClaimRejectedError", "Proof", "check_proof", "comparable", "provable_text"]
+__all__ = ["ClaimRejectedError", "Proof", "check_proof", "comparable", "provable_text", "same_kind"]

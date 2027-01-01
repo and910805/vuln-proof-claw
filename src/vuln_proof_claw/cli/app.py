@@ -753,7 +753,7 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
             "--preset",
             help="Approval preset used for exploit-shaped requests. Without one, they are "
             "refused and only ordinary requests are sent. POST needs one that lists "
-            "api_post_request.",
+            "api_post_request, and PATCH one that lists api_patch_request.",
         ),
     ] = None,
     identities: Annotated[
@@ -790,6 +790,13 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
         typer.Option(
             "--browser",
             help="Let the model open pages in a browser. Needs vuln-proof-claw[browser].",
+        ),
+    ] = False,
+    no_source: Annotated[
+        bool,
+        typer.Option(
+            "--no-source",
+            help="Refuse requests that read the application's own files through a weakness.",
         ),
     ] = False,
     insecure_tls: Annotated[
@@ -834,6 +841,7 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
                     preset_id=preset,
                     max_cost_usd=max_cost_usd,
                     max_turns=max_turns,
+                    no_source=no_source,
                 ),
                 verifier_model=(
                     AnthropicModel(verifier_model, allow_fallback=fallback)
@@ -903,6 +911,10 @@ def _print_hunt(report: HuntReport, *, json_output: bool) -> None:
         "models",
     ):
         typer.echo(f"{key}: {document[key]}")
+    if report.coverage.never_requested:
+        typer.echo("shown by the target but never requested:")
+        for path in report.coverage.never_requested:
+            typer.echo(f"    {path}")
     if not report.usage.priced:
         typer.echo("[note] this model has no known price; the cost is an upper estimate")
 

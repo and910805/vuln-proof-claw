@@ -398,7 +398,7 @@ def test_expired_approval_is_rejected_before_transport_and_not_consumed(
 
 
 def test_capture_contract_rejects_unsafe_method_and_headers() -> None:
-    with pytest.raises(DomainValidationError, match="GET, HEAD and POST"):
+    with pytest.raises(DomainValidationError, match="GET, HEAD, POST and PATCH"):
         HttpCaptureRequest(
             action_id=new_action_id(),
             method=cast("Literal['GET', 'HEAD', 'POST']", "DELETE"),

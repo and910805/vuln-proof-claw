@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import re
 import ssl
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
+from threading import Barrier, BrokenBarrierError
 from typing import Final
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -24,6 +27,7 @@ from vuln_proof_claw.agent.authsession import (
 from vuln_proof_claw.config.identities import IdentityBundle, ResolvedCredential
 from vuln_proof_claw.domain.errors import DomainValidationError
 from vuln_proof_claw.execution.http_capture import (
+    BODY_METHODS,
     CaptureTransportError,
     HttpCaptureLimits,
     HttpCaptureRequest,
@@ -186,28 +190,80 @@ class IdentityTransport(PinnedHttpTransport):
     def send(
         self, request: HttpCaptureRequest, limits: HttpCaptureLimits
     ) -> HttpCaptureResponse:
+        headers = self._headers_for(request)
+        before = self._secrets()
+        return self._received(request, self._exchange(request, limits, headers=headers), before)
+
+    def send_together(
+        self, requests: Sequence[HttpCaptureRequest], limits: HttpCaptureLimits
+    ) -> list[HttpCaptureResponse | Exception]:
+        """Connect every request first, then release them all at once.
+
+        If one cannot connect, none is sent: fewer requests than asked for would answer a
+        different question.
+        """
+        prepared = [(request, self._headers_for(request)) for request in requests]
+        before = self._secrets()
+        gate = Barrier(len(prepared), timeout=limits.timeout_seconds)
+
+        def exchange(
+            item: tuple[HttpCaptureRequest, tuple[tuple[str, str], ...]],
+        ) -> HttpCaptureResponse | Exception:
+            released = False
+
+            def ready() -> None:
+                nonlocal released
+                gate.wait()
+                released = True
+
+            try:
+                return self._exchange(item[0], limits, headers=item[1], ready=ready)
+            except BrokenBarrierError:
+                return CaptureTransportError("burst_could_not_start")
+            except Exception as error:  # noqa: BLE001 - each request fails on its own
+                if not released:
+                    gate.abort()
+                return error
+
+        with ThreadPoolExecutor(max_workers=len(prepared)) as pool:
+            outcomes = list(pool.map(exchange, prepared))
+        # Sessions are not shared between threads, so they are only updated here.
+        return [
+            outcome
+            if isinstance(outcome, Exception)
+            else self._received(request, outcome, before)
+            for request, outcome in zip(requests, outcomes, strict=True)
+        ]
+
+    def _headers_for(self, request: HttpCaptureRequest) -> tuple[tuple[str, str], ...]:
         if request.view:
             raise CaptureTransportError("transport_does_not_open_pages")
         headers = (*request.headers, *request.extra_headers)
-        if request.method == "POST":
+        if request.method in BODY_METHODS:
             headers = (*headers, ("content-type", request.content_type))
-        if self._identities is None:
-            if request.identity:
-                raise CaptureTransportError("identity_unavailable")
-            return self._exchange(request, limits, headers=headers)
-
-        sessions = self._identities.sessions
         if request.identity:
+            if self._identities is None:
+                raise CaptureTransportError("identity_unavailable")
             # A session belongs to the application it was issued by. Scope may allow
             # other hosts, and none of them should be handed this account.
             if origin_of(request.target) != self._identities.origin:
                 raise CaptureTransportError("identity_not_for_this_origin")
-            session = sessions.cookie_header(request.identity)
+            session = self._identities.sessions.cookie_header(request.identity)
             if not session:
                 raise CaptureTransportError("identity_has_no_session")
             headers = (*headers, *session)
-        before = sessions.secrets()
-        response = self._exchange(request, limits, headers=headers)
+        return headers
+
+    def _secrets(self) -> tuple[str, ...]:
+        return () if self._identities is None else tuple(self._identities.sessions.secrets())
+
+    def _received(
+        self, request: HttpCaptureRequest, response: HttpCaptureResponse, before: tuple[str, ...]
+    ) -> HttpCaptureResponse:
+        """Keep a renewed session and mask every session value, old and new."""
+        if self._identities is None:
+            return response
+        sessions = self._identities.sessions
         if request.identity:
             sessions.keep_current(request.identity, response.headers)
         secrets = sorted({*before, *sessions.secrets()}, key=len, reverse=True)

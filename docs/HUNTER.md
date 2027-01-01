@@ -20,7 +20,7 @@ vuln-proof-claw mission hunt MISSION_ID --entry https://app.example.com/ --max-c
 | Option | Purpose | Default |
 | --- | --- | --- |
 | `--entry` | URL where the hunt starts | required |
-| `--preset` | Approval preset for exploit-shaped and `POST` requests | none: they are refused |
+| `--preset` | Approval preset for exploit-shaped, `POST` and `PATCH` requests | none: they are refused |
 | `--identities` | File of test accounts to log in with | none: every request is anonymous |
 | `--model` | Model that hunts | `claude-opus-5-6` |
 | `--verifier-model` | Model that tests claims | same as `--model` |
@@ -28,6 +28,7 @@ vuln-proof-claw mission hunt MISSION_ID --entry https://app.example.com/ --max-c
 | `--max-turns` | Turns before the hunt is stopped | `80` |
 | `--no-fallback` | Do not let the provider answer with another model when the chosen one declines | fallback on |
 | `--browser` | Let the model open pages in a browser | off |
+| `--no-source` | Refuse requests that read the application's own files through a weakness | off |
 | `--insecure-tls` | Do not verify the target's certificate | off |
 | `--json` | Print the `hunt-v1` report | off |
 
@@ -42,26 +43,49 @@ playwright install chromium
 
 ## What the model can send
 
-`GET`, `HEAD` and `POST`, the last with a JSON or form body of up to 16 KiB. It can add request headers, and `PUT`, `PATCH` and `DELETE` do not exist for it. What it cannot send, it records as a lead.
+`GET`, `HEAD`, `POST` and `PATCH`, the last two with a JSON or form body of up to 16 KiB. It can add request headers, and `PUT` and `DELETE` do not exist for it. What it cannot send, it records as a lead.
 
 Code classifies each request from its contents. The model's own description is never used.
 
 | Request | Handling |
 | --- | --- |
 | Ordinary path and parameters | `active_api_probe` (L1): sent if the engagement allows automatic L1 |
-| Any added header other than `Accept`, `Accept-Language` and `X-Requested-With` | `exploit_attempt` (L2), or `api_post_request` for a `POST` |
+| Any added header other than `Accept`, `Accept-Language` and `X-Requested-With` | `exploit_attempt` (L2), or the type of the `POST` or `PATCH` |
 | Anything else: quotes, markup, `..`, URLs, IP addresses, SQL keywords, a state-changing verb | `exploit_attempt` (L2): sent only if `--preset` covers it |
 | Any `POST` that is not refused below | `api_post_request` (L2): sent only if `--preset` lists this type |
+| Any `PATCH` that is not refused below | `api_patch_request` (L2): sent only if `--preset` lists this type |
+| 2 to 10 requests at the same moment | Each is classified as above and needs its own approval. Plain reads become `exploit_attempt` |
 | A destructive verb in the path, a parameter or a body field, percent-encoded or JSON-escaped | Never sent |
-| A `POST` to the login path, one with a password or one-time-code field, a GraphQL mutation, a method override in a parameter or header, or a body that cannot be parsed | Never sent |
+| A `POST` or `PATCH` to the login path, one with a password or one-time-code field, a GraphQL mutation, a method override in a parameter or header, or a body that cannot be parsed | Never sent |
+| A field that replaces a built-in function such as `toString` through `__proto__` or `prototype` | Never sent: it would stop the application |
 | `Host`, `Content-Type` and other headers the transport sets, `Authorization` that is not a bearer token, or a `Cookie` or `Authorization` header together with a test account | Never sent |
 
 > [!WARNING]
-> A `POST` can change data even when nothing in it says so: `POST /api/orders` may simply create an order. The checks above catch what is recognisable. Limit the preset to paths where a stray record is acceptable, and also block deletion in front of the target if a mistake would matter.
+> A `POST` can change data even when nothing in it says so: `POST /api/orders` may simply create an order. A `PATCH` overwrites a value that was there. The model is told to read it first and put it back, but nothing enforces that. The checks above catch what is recognisable. Limit the preset to paths where a stray record is acceptable, and also block deletion in front of the target if a mistake would matter.
 
-An [approver creates the preset](AUTH_AND_APPROVALS.md) in advance, with the action types it covers, a target prefix and a maximum risk. A preset that lists only `exploit_attempt` does not cover `POST`. Every use produces one approval for one exact request. A preset cannot exceed the engagement's own maximum risk, and an L2 engagement is needed for exploit attempts at all.
+An [approver creates the preset](AUTH_AND_APPROVALS.md) in advance, with the action types it covers, a target prefix and a maximum risk. A preset that lists only `exploit_attempt` does not cover `POST`, and one that lists `api_post_request` does not cover `PATCH`. Every use produces one approval for one exact request. A preset cannot exceed the engagement's own maximum risk, and an L2 engagement is needed for exploit attempts at all.
 
 The kill switch and the mission's expiry are checked before every model call and every request.
+
+### Requests at the same moment
+
+Some limits hold for one request at a time and fail for several at once. To test that, the model can send 2 to 10 requests to one endpoint together. Every one is approved, counted and stored separately. If one may not be sent, or one connection does not open, none is sent. A claim proved this way has to be tested this way by the verifier too.
+
+### Testing from the outside only
+
+`--no-source` refuses requests that try to read the application's source, build output or manifests, for example through a path traversal, and tells both roles not to try. Files the site serves to everyone stay readable, and system files such as `/etc/passwd` can still prove a file read. It works on recognisable file names, so check the evidence if the distinction matters to you.
+
+## Before a hunt may end
+
+When the model says it is finished, code compares the responses with the requests and answers with what was left:
+
+- addresses that the target showed and nobody requested;
+- addresses that the page writes to and that were only read;
+- addresses that answered an account and were never tried without a login.
+
+The first time, it also gives a general list of weakness classes to go through. It asks at most twice, and not when little money or few turns are left. What remains is in the report as `never_requested`, `never_written` and `never_without_login`. An address counts as settled if it was requested, refused, or named in `untested` with a reason.
+
+These lists come from the responses, not from the model. They cannot show an address that the target never mentioned.
 
 ## Opening pages in a browser
 
@@ -93,17 +117,18 @@ identities:
 
 - **Credentials stay out of the conversation.** The model sees an account's name, role and what it owns. The password, cookie and token are added as a request leaves, and masked out of the response before it is stored or shown. Values shorter than six characters are not masked, because they would match ordinary text. A new token of an unknown format that the target puts in a response body is not recognised either.
 - **Every account must log in before the hunt starts.** If one cannot, the hunt does not start and no model is called. A failed login is never repeated, so the account is not locked by retries.
-- **An expired session is not mistaken for access control.** On a 401 or a redirect to the login page, the account logs in again and the read is repeated once. If it is refused again, the refusal is real. A `POST` is not repeated automatically. A target that answers 403 when a session ends is not recognised.
+- **An expired session is not mistaken for access control.** On a 401 or a redirect to the login page, the account logs in again and the read is repeated once. If it is refused again, the refusal is real. A `POST`, a `PATCH` or requests sent together are not repeated automatically. A target that answers 403 when a session ends is not recognised.
 - **A session is only sent to the origin in `base_url`**, even if the scope allows other hosts.
 - Logins count against the request budget and are written to the audit log as `hunt.identity_login`.
 
 The verifier has to use the account named in the claim. A verdict reached with another account is sent back.
 
-Evidence for these requests, for requests with added headers and for opened pages uses the schema `http-v2`, which adds the body, its content type, the account's name, the headers, and whether a browser was used. Plain reads are still `http-v1`.
+Evidence for these requests, for requests with added headers and for opened pages uses the schema `http-v2`, which adds the body, its content type, the account's name, the headers, whether a browser was used, and which requests were sent together. Plain reads are still `http-v1`.
 
 ## How a claim becomes a finding
 
 1. **The claim is checked by code.** The cited responses must have been captured in this run. The quoted proof must appear word for word in the payload response and must not appear in the control response. The two requests must be to the same endpoint, with the same method, differing only in the query, the body, the added headers, the account or one path segment, and both opened in the browser or neither. High and critical claims must have a control.
+   A claim can also name earlier requests it depends on, such as the `PATCH` whose effect a `GET` then shows. They are stored with the finding, and the verifier repeats them first.
 2. **A verifier tests it.** It sees what was claimed and where, but not the hunter's reasoning. It must send its own requests. A verdict that cites anything else, or another endpoint, is not accepted.
 3. **A person decides.** Nothing is marked `verified` automatically.
 
@@ -135,13 +160,36 @@ A run that was cut short and a target with nothing wrong both produce an empty l
 
 ## Limits
 
-- It has been measured on one target only: the Next.js application of DynAST-Bench, which has 40 documented weaknesses, with `claude-opus-5-6` and two ordinary accounts. See the table below. One application says little about others, and three runs are too few to compare settings. The automated tests use a scripted model; they show that the controls hold, not how much a model finds.
-- It can leave lasting changes. In the second run it proved a privilege escalation by making a test account an administrator, which it could not undo. Do not list `api_post_request` in a preset for a system where that is unacceptable. Read `hunter_statement` in the JSON report for the records it says it left behind.
-- It cannot send `PATCH` or send requests in parallel, so weaknesses that need these are recorded as leads.
+- It has been measured on two practice applications only, the Next.js and FastAPI ones of DynAST-Bench, with `claude-opus-5-6` and two ordinary accounts. See the tables below. They were written to contain weaknesses, and say little about other systems. The runs are too few to compare settings. The automated tests use a scripted model; they show that the controls hold, not how much a model finds.
+- It can leave lasting changes. In the second run it proved a privilege escalation by making a test account an administrator, which it could not undo. Do not list `api_post_request` or `api_patch_request` in a preset for a system where that is unacceptable. Read `hunter_statement` in the JSON report for the records it says it left behind.
+- It cannot send `PUT` or `DELETE`, upload a file or try to log in, so weaknesses that need these are recorded as leads.
+- Requests sent together leave within a few milliseconds of each other. A race that needs a smaller window can be missed.
 - The checks show that a claim is supported by responses, not that its severity is right.
 - Masking of personal data covers two kinds of identifier, and only when they are written in the usual form.
 - The browser holds a test account's cookie or bearer token, but nothing that an application keeps in `localStorage`. Such an application appears logged out in it.
 - Weaknesses that only show when a page sends a `POST` are not seen in the browser, because that request is held back.
+
+### Current version
+
+Measured on 2027-01-01 with `--browser`, `--no-source` and a preset that covers all three action types. Every run started on a fresh copy of the application and ended as `finished`.
+
+| Application | Claims confirmed | Of the documented weaknesses | Requests | Time | Cost |
+| --- | --- | --- | --- | --- | --- |
+| Next.js, first | 27 of 28 | 25 of 40 | 442 | 32 min | $7.81 |
+| Next.js, second | 30 of 30 | 28 of 40 | 453 | 32 min | $7.71 |
+| FastAPI, first | 33 of 33 | 29 of 36 | 415 | 23 min | $5.65 |
+| FastAPI, second | 34 of 34 | 30 of 36 | 449 | 25 min | $5.97 |
+
+- **Every claim was reproduced with separate scripts** on fresh copies, including the one that was not confirmed: a race for the last seats. The hunter had used up the seats of the account named in the claim, and the verifier could only show the race with the other account. Claims outside the documented ones were real as well.
+- **No response contained application source** according to a search of all stored evidence for typical source text.
+- **The changes were made after we knew what earlier runs on the Next.js application had missed.** The prompts name only general classes, but that result is not blind. The FastAPI application had not been hunted before. It publishes an OpenAPI document, which makes its addresses easier to find.
+- A weakness counts as found if a confirmed claim shows it at the same endpoint. One claim about credentials in a script covers two of the 40; it showed the password but not that it works, which the separate script did.
+- Two runs before these ended as `output_truncated` with nothing to show: the model tried to report everything in one reply. A reply that is cut off now keeps the calls that arrived, and the model is told to report as it goes.
+- The rule about built-in functions was added after these runs.
+
+Missed in both runs on Next.js: forged tokens for the reports page, a permissive CORS policy, an open redirect, an exposed `.env.production` file, an API key on the home page, published source maps, predictable session IDs, and weaknesses that need a login attempt, a password or an editor account. Missed in both on FastAPI: weaknesses that need a login attempt, a password, a password reset or a file upload.
+
+### Earlier version
 
 | Run on 2026-12-31 | Outcome | Claims confirmed | Of the 40 documented | Requests | Cost |
 | --- | --- | --- | --- | --- | --- |
@@ -149,10 +197,10 @@ A run that was cut short and a target with nothing wrong both produce an empty l
 | Limit of $500 | `finished` | 18 of 18 | 15 | 259 | $4.54 |
 | Limit of $500, added headers and `--browser`* | `finished` | 26 of 26 | 25 | 357 | $6.29 |
 
-\* Before a fix that makes the browser wait for slow answers. It has not been measured since.
+\* Before a fix that makes the browser wait for slow answers.
 
 Every confirmed claim was also reproduced with a separate script. The claims outside the 40 were real but not in the answer key. A larger limit changed little; headers and the browser changed more, though one run each cannot separate that from chance. One claim in the third run covers two of the 40, and for one of those it showed the exposed password but not that it works. The billing entry is counted in every run because the endpoint is the same, but the claims are about a missing role check while the answer key describes unchecked quantities.
 
 In the third run the model also read part of the application's source through a path traversal it had found. 17 of the 25 were captured before that and 8 after, so do not read 25 as a result from the outside only. The first run did the same; the second did not.
 
-Most of what it missed it did notice, and recorded as leads because it could not send the proof: weaknesses that need `PATCH`, parallel requests, a login attempt, or a page that posts messages to another. A permissive CORS policy, an exposed `.env` file and an API key on the home page were among those not noticed at all. `finished` means the model stopped looking, not that nothing is left.
+`finished` means the model stopped looking, not that nothing is left.

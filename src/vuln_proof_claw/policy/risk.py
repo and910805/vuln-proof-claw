@@ -35,6 +35,8 @@ ACTION_RISK_LEVELS: Final = MappingProxyType(
         # Its own type, so that an approval preset written for exploit attempts when
         # only GET existed does not silently start covering POST.
         "api_post_request": RiskLevel.L2,
+        # Separate for the same reason: a POST usually adds a record, a PATCH changes one.
+        "api_patch_request": RiskLevel.L2,
         "password_test": RiskLevel.L2,
         "file_upload": RiskLevel.L2,
         "post_exploitation": RiskLevel.L3,

@@ -19,6 +19,7 @@ from vuln_proof_claw.agent.hunter.loop import ToolReply
 from vuln_proof_claw.domain.enums import FindingSeverity
 
 _PREVIEW_CHARACTERS: Final = 6_000
+_SHORTEST_PREVIEW: Final = 1_000
 _MAXIMUM_READ_CHARACTERS: Final = 12_000
 _MAXIMUM_MATCHES: Final = 10
 _MATCH_CONTEXT: Final = 200
@@ -35,16 +36,24 @@ _REFUSAL_HELP: Final = {
     "engagement does not allow that risk level. Work with ordinary requests or record a lead.",
     "destructive_path_refused": "The path contains a destructive verb and is never requested.",
     "destructive_parameter_refused": "A parameter contains a destructive verb and is never sent.",
-    "preset_action_type_mismatch": "The approval does not cover this kind of request. A POST "
-    "needs its own approval. Record a lead.",
+    "preset_action_type_mismatch": "The approval does not cover this kind of request. POST "
+    "and PATCH each need their own approval. Record a lead.",
     "login_path_refused": "Logins are done for you. Set 'identity' instead.",
     "credential_change_refused": "Requests that carry or change credentials are never sent. "
     "Record a lead.",
+    "built_in_overwrite_refused": "Replacing a built-in function for every object would stop "
+    "the application. Use a property name of your own.",
     "method_override_refused": "A request may not ask to be treated as another method.",
     "credential_guess_refused": "Only a bearer token may be sent as Authorization. Logins are "
     "never guessed.",
     "identity_with_credential_header_refused": "Leave 'identity' empty to send your own Cookie "
     "or Authorization header.",
+    "source_code_refused": "This run may not read the application's own files through a "
+    "weakness. Prove a file read with a system file such as /etc/passwd instead.",
+    "burst_size_not_allowed": "Send between 2 and 10 requests together.",
+    "burst_exceeds_rate": "That many at once would pass the allowed request rate. Send fewer.",
+    "burst_exceeds_budget": "The remaining request budget does not cover that many.",
+    "burst_could_not_start": "Not every connection opened, so nothing was sent.",
     "browser_got_no_response": "The page did not load. It may be a download.",
     "browser_visit_failed": "The page did not load in time, or the browser stopped.",
     "graphql_write_refused": "GraphQL mutations are never sent. Queries are allowed.",
@@ -77,14 +86,23 @@ def _text(description: str) -> dict[str, Any]:
     return {"type": "string", "description": description}
 
 
+_HEADER_LINES: Final = {
+    "type": "array",
+    "items": {"type": "string"},
+    "description": "Extra request headers, each as 'Name: value'. Usually empty. Unusual "
+    "headers need an approval. Host, Content-Type and other headers that the transport "
+    "sets are refused, and so are Cookie and Authorization together with an identity.",
+}
+
+
 HTTP_REQUEST: Final = ToolSpec(
     "http_request",
-    "Send one request to the authorised target and store the response as evidence. A POST "
-    "always needs an approval, so use GET where it answers the question. Name an identity to "
+    "Send one request to the authorised target and store the response as evidence. POST and "
+    "PATCH always need an approval, so use GET where it answers the question. Name an identity to "
     "act as a logged-in account. Redirects are not followed. Returns an "
     "evidence_id, the status, the headers, and the start of the body.",
     _object(
-        method={"type": "string", "enum": ["GET", "HEAD", "POST"]},
+        method={"type": "string", "enum": ["GET", "HEAD", "POST", "PATCH"]},
         url=_text("Absolute URL, with any query string percent-encoded."),
         identity=_text("Name of a supplied account, or an empty string for no login."),
         body_type={
@@ -92,14 +110,32 @@ HTTP_REQUEST: Final = ToolSpec(
             "enum": ["none", "json", "form"],
             "description": "Format of the body. 'none' for GET and HEAD.",
         },
-        body=_text("The POST body, or an empty string."),
-        headers={
+        body=_text("The body of a POST or PATCH, or an empty string."),
+        headers=_HEADER_LINES,
+    ),
+)
+SEND_TOGETHER: Final = ToolSpec(
+    "send_together",
+    "Send several requests to one URL at the same moment, to test whether a limit, a balance "
+    "or a one-time action holds when they overlap. One request is sent for each entry in "
+    "'bodies'. All of them are refused if one is. Each response is stored as its own "
+    "evidence. Needs an approval. Use the smallest number that answers the question.",
+    _object(
+        method={"type": "string", "enum": ["GET", "POST", "PATCH"]},
+        url=_text("Absolute URL, with any query string percent-encoded."),
+        identity=_text("Name of a supplied account, or an empty string for no login."),
+        body_type={
+            "type": "string",
+            "enum": ["none", "json", "form"],
+            "description": "Format of every body. 'none' for GET.",
+        },
+        bodies={
             "type": "array",
             "items": {"type": "string"},
-            "description": "Extra request headers, each as 'Name: value'. Usually empty. Unusual "
-            "headers need an approval. Host, Content-Type and other headers that the transport "
-            "sets are refused, and so are Cookie and Authorization together with an identity.",
+            "description": "2 to 10 bodies. Repeat one to send the same request several times. "
+            "For GET, give an empty string for each request.",
         },
+        headers=_HEADER_LINES,
     ),
 )
 OPEN_PAGE: Final = ToolSpec(
@@ -146,6 +182,13 @@ REPORT_FINDING: Final = ToolSpec(
         cwe_id=_text("For example 'CWE-89', or an empty string if none fits."),
         severity={"type": "string", "enum": [item.value for item in FindingSeverity]},
         payload_evidence_id=_text("The response that shows the problem."),
+        setup_evidence_ids={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Earlier requests without which the payload request would not show "
+            "the problem, in order, for example the PATCH whose effect a GET then shows. "
+            "The verifier is told to send them first. Usually empty.",
+        },
         control_evidence_id=_text(
             "A comparable response without the problem. Required for high and critical; "
             "otherwise may be an empty string."
@@ -165,7 +208,7 @@ FINISH: Final = ToolSpec(
         untested={
             "type": "array",
             "items": {"type": "string"},
-            "description": "Endpoints or ideas not tested, each with the reason.",
+            "description": "Endpoints or ideas not tested, each with its path and the reason.",
         },
     ),
 )
@@ -186,8 +229,15 @@ SUBMIT_VERDICT: Final = ToolSpec(
     ),
 )
 
-HUNTER_TOOLS: Final = (HTTP_REQUEST, READ_EVIDENCE, RECORD_LEAD, REPORT_FINDING, FINISH)
-VERIFIER_TOOLS: Final = (HTTP_REQUEST, READ_EVIDENCE, SUBMIT_VERDICT)
+HUNTER_TOOLS: Final = (
+    HTTP_REQUEST,
+    SEND_TOGETHER,
+    READ_EVIDENCE,
+    RECORD_LEAD,
+    REPORT_FINDING,
+    FINISH,
+)
+VERIFIER_TOOLS: Final = (HTTP_REQUEST, SEND_TOGETHER, READ_EVIDENCE, SUBMIT_VERDICT)
 
 
 def arguments_of(call: ToolCall, spec: ToolSpec) -> dict[str, Any]:
@@ -205,10 +255,10 @@ def arguments_of(call: ToolCall, spec: ToolSpec) -> dict[str, Any]:
         }[rule["type"]]
         if not valid or ("enum" in rule and value not in rule["enum"]):
             raise ToolInputError(f"field '{name}' is invalid")
-        if isinstance(value, str):
-            limit = _LENGTH_LIMITS.get(name, _DEFAULT_LENGTH_LIMIT)
-            if len(value) > limit or "\x00" in value:
-                raise ToolInputError(f"field '{name}' must be plain text up to {limit} characters")
+        limit = _LENGTH_LIMITS.get(name, _DEFAULT_LENGTH_LIMIT)
+        texts = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+        if any(len(text) > limit or "\x00" in text for text in texts):
+            raise ToolInputError(f"field '{name}' must be plain text up to {limit} characters")
     return given
 
 
@@ -225,6 +275,30 @@ def http_request(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply
     except GatewayRefusedError as error:
         return _refused(error)
     return ToolReply(_render(capture))
+
+
+def send_together(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+    try:
+        results = gateway.send_together(
+            arguments["method"],
+            arguments["url"],
+            bodies=arguments["bodies"],
+            identity=arguments["identity"],
+            content_type=_CONTENT_TYPES[arguments["body_type"]],
+            headers=_headers(arguments["headers"]),
+        )
+    except GatewayRefusedError as error:
+        return _refused(error)
+    preview = max(_SHORTEST_PREVIEW, _PREVIEW_CHARACTERS // len(results))
+    texts = [
+        _render(item, preview)
+        if isinstance(item, Capture)
+        else f"no response: {item}. It may still have reached the target."
+        for item in results
+    ]
+    return ToolReply(
+        "\n\n".join(f"[{number} of {len(texts)}]\n{text}" for number, text in enumerate(texts, 1))
+    )
 
 
 def open_page(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
@@ -278,9 +352,9 @@ def _matches(body: str, needle: str) -> str:
     return f"<target_response>\n{joined}\n</target_response>"
 
 
-def _render(capture: Capture) -> str:
+def _render(capture: Capture, limit: int = _PREVIEW_CHARACTERS) -> str:
     headers = "\n".join(f"{name}: {value}" for name, value in capture.headers)
-    preview = capture.body[:_PREVIEW_CHARACTERS]
+    preview = capture.body[:limit]
     more = (
         f"\n[body cut at {len(preview)} of {len(capture.body)} characters; "
         "use read_evidence for the rest]"
@@ -306,6 +380,7 @@ __all__ = [
     "READ_EVIDENCE",
     "RECORD_LEAD",
     "REPORT_FINDING",
+    "SEND_TOGETHER",
     "SUBMIT_VERDICT",
     "VERIFIER_TOOLS",
     "ToolInputError",
@@ -313,4 +388,5 @@ __all__ = [
     "http_request",
     "open_page",
     "read_evidence",
+    "send_together",
 ]

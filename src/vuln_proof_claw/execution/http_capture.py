@@ -12,9 +12,10 @@ import base64
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal, Protocol, cast
+from typing import Final, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
@@ -23,6 +24,7 @@ from vuln_proof_claw.domain.action_state import transition_action
 from vuln_proof_claw.domain.enums import ActionState
 from vuln_proof_claw.domain.errors import DomainValidationError
 from vuln_proof_claw.domain.identifiers import ActionId, EvidenceId, new_evidence_id
+from vuln_proof_claw.domain.models import Action
 from vuln_proof_claw.evidence.canonical import canonical_json
 from vuln_proof_claw.evidence.models import EvidenceMetadata, EvidenceRecord
 from vuln_proof_claw.evidence.persistence import PersistentEvidenceStore
@@ -32,10 +34,13 @@ from vuln_proof_claw.execution.authorization import (
     begin_execution,
 )
 from vuln_proof_claw.execution.http_contract import http_parameter_digest
-from vuln_proof_claw.persistence.repositories import ActionRepository
+from vuln_proof_claw.persistence.repositories import ActionRepository, Stored
 from vuln_proof_claw.policy.scope import normalize_query, normalize_target
 
-_ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST"})
+HttpMethod = Literal["GET", "HEAD", "POST", "PATCH"]
+#: Methods that carry a body and may change something.
+BODY_METHODS: Final = frozenset({"POST", "PATCH"})
+_ALLOWED_METHODS = frozenset({"GET", "HEAD"}) | BODY_METHODS
 BODY_CONTENT_TYPES = frozenset({"application/json", "application/x-www-form-urlencoded"})
 MAX_REQUEST_BODY_BYTES = 16 * 1024
 _IDENTITY_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
@@ -49,6 +54,7 @@ TRANSPORT_HEADERS = frozenset(
     | {"proxy-authorization"}
 )
 _MAX_EXTRA_HEADERS = 10
+_BURST = re.compile(r"[0-9a-z-]{1,40}:\d{1,2}/\d{1,2}")
 _FRAGMENT = re.compile(r"[\x21-\x7e]{0,4096}")
 _MAX_HEADER_COUNT = 100
 _MAX_HEADER_BYTES = 64 * 1024
@@ -80,7 +86,7 @@ class HttpCaptureRequest:
     """Protected request parameters bound to an existing queued Action."""
 
     action_id: ActionId
-    method: Literal["GET", "HEAD", "POST"]
+    method: HttpMethod
     target: str
     headers: tuple[tuple[str, str], ...] = ()
     query: str = ""
@@ -98,6 +104,9 @@ class HttpCaptureRequest:
     fragment: str = ""
     """The part after ``#``. Only a browser has a use for it."""
 
+    burst: str = ""
+    """``group:position/size`` when it is sent at the same moment as others."""
+
     def __post_init__(self) -> None:
         """Split the query from the target.
 
@@ -108,20 +117,22 @@ class HttpCaptureRequest:
         """
         method = self.method.upper()
         if method not in _ALLOWED_METHODS:
-            raise DomainValidationError("HTTP capture only supports GET, HEAD and POST")
-        if method == "POST":
+            raise DomainValidationError("HTTP capture only supports GET, HEAD, POST and PATCH")
+        if method in BODY_METHODS:
             if self.content_type not in BODY_CONTENT_TYPES:
-                raise DomainValidationError("a POST must declare a supported content type")
+                raise DomainValidationError(f"a {method} must declare a supported content type")
             if len(self.body.encode()) > MAX_REQUEST_BODY_BYTES:
                 raise DomainValidationError("request body exceeds limit")
         elif self.body or self.content_type:
-            raise DomainValidationError("only a POST may carry a body")
+            raise DomainValidationError("only a POST or PATCH may carry a body")
         if self.identity and _IDENTITY_NAME.fullmatch(self.identity) is None:
             raise DomainValidationError("identity name is invalid")
         if self.view and (method != "GET" or self.extra_headers):
             raise DomainValidationError("a page is opened with a plain GET")
         if self.fragment and (not self.view or _FRAGMENT.fullmatch(self.fragment) is None):
             raise DomainValidationError("fragment is invalid")
+        if self.burst and (self.view or _BURST.fullmatch(self.burst) is None):
+            raise DomainValidationError("burst is invalid")
         object.__setattr__(self, "extra_headers", _checked_extra_headers(self.extra_headers))
         inline = urlsplit(self.target).query
         if inline and self.query:
@@ -137,7 +148,7 @@ class HttpCaptureRequest:
     def extension(self) -> dict[str, object]:
         """Return what makes this more than a plain read, or nothing."""
         fields: dict[str, object] = {}
-        if self.method == "POST":
+        if self.method in BODY_METHODS:
             fields |= {"body": self.body, "content_type": self.content_type}
         if self.identity:
             fields["identity"] = self.identity
@@ -147,6 +158,8 @@ class HttpCaptureRequest:
             fields["view"] = self.view
         if self.fragment:
             fields["fragment"] = self.fragment
+        if self.burst:
+            fields["burst"] = self.burst
         return fields
 
     def as_recorded(self) -> dict[str, object]:
@@ -214,6 +227,16 @@ class HttpCaptureTransport(Protocol):
         limits: HttpCaptureLimits,
     ) -> HttpCaptureResponse:
         """Send without redirects and return a bounded response."""
+
+
+@runtime_checkable
+class BurstTransport(Protocol):
+    """A transport that can release several requests at the same moment."""
+
+    def send_together(
+        self, requests: Sequence[HttpCaptureRequest], limits: HttpCaptureLimits
+    ) -> list[HttpCaptureResponse | Exception]:
+        """Return one response or failure for each request, in the same order."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,7 +397,7 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
             required=frozenset({"headers", "method", "target"}),
             optional=frozenset(
                 {"query", "body", "content_type", "identity"}
-                | {"extra_headers", "view", "fragment"}
+                | {"extra_headers", "view", "fragment", "burst"}
             ),
         )
         response_data = _capture_object(
@@ -391,6 +414,7 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
         identity = request_data.get("identity", "")
         view = request_data.get("view", "")
         fragment = request_data.get("fragment", "")
+        burst = request_data.get("burst", "")
         final_target = response_data["final_target"]
         status_code = response_data["status_code"]
         encoded_body = response_data["body_base64"]
@@ -405,6 +429,7 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
             or not isinstance(identity, str)
             or view not in {"", "browser"}
             or not isinstance(fragment, str)
+            or not isinstance(burst, str)
             or not isinstance(final_target, str)
             or not isinstance(status_code, int)
             or isinstance(status_code, bool)
@@ -414,7 +439,7 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
             raise InvalidHttpCaptureEvidenceError("http_capture_fields_invalid")
         request = HttpCaptureRequest(
             action_id=action_id,
-            method=cast('Literal["GET", "HEAD", "POST"]', method),
+            method=cast("HttpMethod", method),
             target=target,
             headers=_capture_headers(request_data["headers"]),
             query=query,
@@ -424,6 +449,7 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
             extra_headers=_capture_headers(request_data.get("extra_headers", [])),
             view=view,
             fragment=fragment,
+            burst=burst,
         )
         body = base64.b64decode(encoded_body, validate=True)
         if len(body) > _MAX_RESPONSE_BYTES or hashlib.sha256(body).hexdigest() != body_sha256:
@@ -445,6 +471,15 @@ def parse_http_capture_evidence(raw: bytes, *, action_id: ActionId) -> ParsedHtt
         raise InvalidHttpCaptureEvidenceError("http_capture_evidence_invalid") from error
 
 
+@dataclass(frozen=True, slots=True)
+class _Started:
+    """An authorized request whose action is already marked running."""
+
+    request: HttpCaptureRequest
+    action: Stored[Action]
+    scope_decision: str
+
+
 class HttpCaptureCoordinator:
     """Authorize, execute through an injected boundary, and persist one capture."""
 
@@ -462,8 +497,41 @@ class HttpCaptureCoordinator:
     ) -> HttpCaptureResult:
         timestamp = (at or datetime.now(UTC)).astimezone(UTC)
         capture_limits = limits or HttpCaptureLimits()
-        action_repository = ActionRepository(self._session)
-        stored_action = action_repository.get(request.action_id)
+        started = self._begin(request, at=timestamp)
+        outcome: HttpCaptureResponse | Exception
+        try:
+            outcome = self._transport.send(request, capture_limits)
+        except Exception as error:  # noqa: BLE001 - arbitrary transports fail closed
+            outcome = error
+        return self._conclude(
+            started, outcome, capture_limits, at=timestamp, evidence_id=evidence_id
+        )
+
+    def capture_together(
+        self,
+        requests: Sequence[HttpCaptureRequest],
+        *,
+        limits: HttpCaptureLimits | None = None,
+        at: datetime | None = None,
+    ) -> list[HttpCaptureResult]:
+        """Capture several requests released at the same moment.
+
+        Every one is authorized before any is sent, so a single refusal stops them all.
+        """
+        if not isinstance(self._transport, BurstTransport):
+            raise CapturePolicyError("transport_cannot_send_together")
+        timestamp = (at or datetime.now(UTC)).astimezone(UTC)
+        capture_limits = limits or HttpCaptureLimits()
+        started = [self._begin(request, at=timestamp) for request in requests]
+        outcomes = self._transport.send_together(requests, capture_limits)
+        return [
+            self._conclude(item, outcome, capture_limits, at=timestamp)
+            for item, outcome in zip(started, outcomes, strict=True)
+        ]
+
+    def _begin(self, request: HttpCaptureRequest, *, at: datetime) -> _Started:
+        """Recheck authority and mark the action running, before anything is sent."""
+        stored_action = ActionRepository(self._session).get(request.action_id)
         if stored_action is None:
             raise CapturePolicyError("action_not_found")
         action = stored_action.entity
@@ -476,14 +544,30 @@ class HttpCaptureCoordinator:
             authorization = authorize_queued_action(
                 self._session,
                 stored_action,
-                at=timestamp,
+                at=at,
             )
         except ExecutionAuthorizationError as error:
             raise CapturePolicyError(str(error)) from error
-        decision = authorization.decision
-        running_stored = begin_execution(self._session, authorization, at=timestamp)
+        running = begin_execution(self._session, authorization, at=at)
+        return _Started(request, running, authorization.decision.reason)
+
+    def _conclude(
+        self,
+        started: _Started,
+        outcome: HttpCaptureResponse | Exception,
+        capture_limits: HttpCaptureLimits,
+        *,
+        at: datetime,
+        evidence_id: EvidenceId | None = None,
+    ) -> HttpCaptureResult:
+        """Store what came back, or the reason nothing usable did."""
+        request, running_stored, timestamp = started.request, started.action, at
+        action = running_stored.entity
+        action_repository = ActionRepository(self._session)
         try:
-            response = self._transport.send(request, capture_limits)
+            if isinstance(outcome, Exception):
+                raise outcome
+            response = outcome
             if response.final_target != request.target:
                 raise CaptureTransportError("redirect_or_target_change_rejected")
             if len(response.body) > capture_limits.max_response_bytes:
@@ -516,7 +600,7 @@ class HttpCaptureCoordinator:
                 "redirects": "followed_within_scope" if request.view else "disabled",
                 "transport": "injected",
             },
-            scope_decision=decision.reason,
+            scope_decision=started.scope_decision,
             approval_id=action.approval_id,
             media_type="application/vnd.vuln-proof-claw.http-capture+json",
         )

@@ -55,6 +55,9 @@ class FakeConnection:
         self.request_args: tuple[Any, ...] | None = None
         self.closed = False
 
+    def connect(self) -> None:
+        return
+
     def request(self, *args: Any, **kwargs: Any) -> None:
         self.request_args = (*args, kwargs)
 

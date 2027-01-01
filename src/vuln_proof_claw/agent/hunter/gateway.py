@@ -14,7 +14,7 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
@@ -32,15 +32,24 @@ from vuln_proof_claw.domain.action_state import transition_action
 from vuln_proof_claw.domain.autonomous import Mission
 from vuln_proof_claw.domain.enums import ActionState, UsageKind
 from vuln_proof_claw.domain.errors import DomainValidationError
-from vuln_proof_claw.domain.identifiers import EvidenceId, MissionId, TaskId, new_action_id
+from vuln_proof_claw.domain.identifiers import (
+    EvidenceId,
+    MissionId,
+    TaskId,
+    new_action_id,
+    new_identifier,
+)
 from vuln_proof_claw.domain.models import Action, Flow, Task, UsageSample
 from vuln_proof_claw.execution.http_capture import (
+    BODY_METHODS,
     HttpCaptureCoordinator,
     HttpCaptureError,
     HttpCaptureLimits,
     HttpCaptureRequest,
     HttpCaptureResponse,
+    HttpCaptureResult,
     HttpCaptureTransport,
+    HttpMethod,
     capture_parameter_digest,
 )
 from vuln_proof_claw.execution.preset_approval import (
@@ -66,13 +75,15 @@ from vuln_proof_claw.policy.scope import normalize_query, normalize_target
 ENGINE_NAME: Final = "hunter"
 _PROBE: Final = "active_api_probe"
 _EXPLOIT: Final = "exploit_attempt"
-_POST: Final = "api_post_request"
+#: Each method that writes has its own action type, so approving one never approves another.
+_WRITES: Final = {"POST": "api_post_request", "PATCH": "api_patch_request"}
 _JSON: Final = "application/json"
 
 _MAXIMUM_DECODING_ROUNDS: Final = 4
 _MAXIMUM_PLAIN_VALUE_LENGTH: Final = 200
 _WAIT_SLICE_SECONDS: Final = 2.0
 _MAXIMUM_PAGE_REQUESTS: Final = 60
+_BURST_SIZES: Final = range(2, 11)
 
 #: Characters an ordinary request is made of. An allow list, so that a payload written
 #: in a way nobody anticipated is treated as a payload rather than waved through.
@@ -117,7 +128,39 @@ _STATE_CHANGING_WORDS: Final = frozenset(
     | {"assign", "enable", "activate", "invite", "generate", "logout", "signout"}
     | {"unsubscribe", "approve", "cancel", "transfer", "pay", "execute", "run", "trigger"}
 )
+#: States in which an action of ours can still be called off.
+_OPEN: Final = frozenset({ActionState.PENDING_APPROVAL, ActionState.QUEUED})
 _WORD: Final = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])")
+
+
+_SOURCE_NAME: Final = (
+    r"\.(?:tsx?|jsx?|mjs|cjs|py|rb|php|java|kt|go|cs|rs|exs?|vue|svelte|erb|ejs|hbs|twig|"
+    r"jinja2?|map|json|ya?ml|toml|lock|csproj)\b"
+)
+#: A value that reaches for one of the application's own files: by climbing out of a folder,
+#: by an absolute path, by a file address, or from code that opens files.
+_SOURCE_READ: Final = re.compile(
+    rf"(?:\.\.[\\/]|(?<![\w:/.])/(?:[\w.@()\[\]-]+/)+|file:/*)[^\s'\"`?&]*{_SOURCE_NAME}|"
+    rf"\b(?:read\w*|open\w*|cat|head|tail|less|require|include|import)\b.{{0,120}}{_SOURCE_NAME}",
+    re.IGNORECASE,
+)
+
+
+_SHARED_OBJECT: Final = frozenset({"__proto__", "prototype"})
+#: Replacing one of these for every object stops the whole application until a restart.
+_BUILT_IN: Final = frozenset(
+    {
+        "constructor",
+        "hasOwnProperty",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
+        "then",
+        "toJSON",
+        "toLocaleString",
+        "toString",
+        "valueOf",
+    }
+)
 
 
 class GatewayRefusedError(Exception):
@@ -154,6 +197,8 @@ class Capture:
     #: ``browser`` when this is the report of a page visit, not a response body.
     view: str = ""
     fragment: str = ""
+    #: ``group:position/size`` when it was sent at the same moment as others.
+    burst: str = ""
     #: What the gateway noticed about this response, for the model to read.
     note: str = ""
 
@@ -180,6 +225,15 @@ class _Wanted:
     view: Literal["", "browser"] = ""
 
 
+def _classified(method: str, path: str) -> EndpointRisk:
+    """Classify by name as well as by method.
+
+    The shared rule stops at the method for a PATCH, which would hide a path that says it
+    deletes something.
+    """
+    return classify_endpoint("POST" if method in BODY_METHODS else method, path).risk
+
+
 def _names_a_change(path: str) -> bool:
     return bool(_STATE_CHANGING_WORDS.intersection(w.lower() for w in _WORD.findall(path)))
 
@@ -204,9 +258,9 @@ def _require_harmless_headers(
             raise GatewayRefusedError("destructive_parameter_refused")
         if value.startswith(("/", "http:", "https:")):
             path = urlsplit(value).path or "/"
-            if classify_endpoint(method, path).risk is EndpointRisk.DESTRUCTIVE:
+            if _classified(method, path) is EndpointRisk.DESTRUCTIVE:
                 raise GatewayRefusedError("destructive_path_refused")
-            if method == "POST" and _CREDENTIAL_FIELD.search(path):
+            if method in BODY_METHODS and _CREDENTIAL_FIELD.search(path):
                 raise GatewayRefusedError("credential_change_refused")
     return lowered
 
@@ -270,7 +324,7 @@ def classify_request(  # noqa: PLR0913 - every part of a request decides what it
     """
     path = _decoded(urlsplit(target).path) or "/"
     fields = parse_qsl(query, keep_blank_values=True)
-    if method == "POST":
+    if method in BODY_METHODS:
         fields += _body_pairs(content_type, body)
     if fragment:
         # "#/orders" is how single-page applications write an ordinary address.
@@ -282,14 +336,17 @@ def classify_request(  # noqa: PLR0913 - every part of a request decides what it
         (_decoded(name), _decoded(value))
         for name, value in fields
     ]
-    endpoint = classify_endpoint(method, path if path.startswith("/") else f"/{path}")
-    if endpoint.risk is EndpointRisk.DESTRUCTIVE:
+    if _classified(method, path if path.startswith("/") else f"/{path}") is (
+        EndpointRisk.DESTRUCTIVE
+    ):
         raise GatewayRefusedError("destructive_path_refused")
     if any(_DESTRUCTIVE_PARAMETER.search(part) for pair in pairs for part in pair):
         raise GatewayRefusedError("destructive_parameter_refused")
     if any(_METHOD_OVERRIDE.fullmatch(name) for name, _value in pairs):
         raise GatewayRefusedError("method_override_refused")
-    if method == "POST":
+    if _replaces_a_built_in(name for name, _value in pairs):
+        raise GatewayRefusedError("built_in_overwrite_refused")
+    if method in BODY_METHODS:
         documents = [value for name, value in pairs if name == "query"]
         if any(_GRAPHQL_WRITE.search(document) for document in documents):
             raise GatewayRefusedError("graphql_write_refused")
@@ -298,7 +355,7 @@ def classify_request(  # noqa: PLR0913 - every part of a request decides what it
             for text in (path, *(name for name, _value in pairs), *documents)
         ):
             raise GatewayRefusedError("credential_change_refused")
-        return _POST
+        return _WRITES[method]
     ordinary = (
         not _names_a_change(path)
         and all(name in _ORDINARY_HEADERS for name, _value in added)
@@ -314,6 +371,29 @@ def classify_request(  # noqa: PLR0913 - every part of a request decides what it
         )
     )
     return _PROBE if ordinary else _EXPLOIT
+
+
+def _reads_source(wanted: _Wanted) -> bool:
+    """Return whether the request tries to read the application's own files."""
+    parts = urlsplit(wanted.url)
+    given = [(name, value) for name, value in wanted.headers]
+    given += parse_qsl(parts.query, keep_blank_values=True)
+    if wanted.method in BODY_METHODS:
+        given += _body_pairs(wanted.content_type, wanted.body)
+    path = _decoded(parts.path)
+    texts = [_decoded(text) for pair in given for text in pair] + ([path] if ".." in path else [])
+    return any(_SOURCE_READ.search(text) for text in texts)
+
+
+def _replaces_a_built_in(names: Iterable[str]) -> bool:
+    """Return whether the fields would replace a function that every object relies on.
+
+    Showing that a shared object can be written to only needs a name nobody uses.
+    """
+    parts = {part for name in names for part in re.split(r"[.\[\]]+", name)}
+    # "constructor.prototype" is a way to reach the shared object, not a replacement.
+    targets = _BUILT_IN - ({"constructor"} if "prototype" in parts else set())
+    return bool(parts & _SHARED_OBJECT and parts & targets)
 
 
 def _body_text(response: HttpCaptureResponse) -> str:
@@ -341,6 +421,7 @@ class TargetGateway:
         preset_id: str | None = None,
         identities: HuntIdentities | None = None,
         browser: PageBrowser | None = None,
+        refuse_source: bool = False,
         limits: HttpCaptureLimits | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], None] = time.sleep,
@@ -353,6 +434,7 @@ class TargetGateway:
         self._preset_id = preset_id
         self._identities = identities
         self._browser = browser
+        self._refuse_source = refuse_source
         self._limits = limits or HttpCaptureLimits()
         self._clock = clock
         self._sleep = sleep
@@ -362,6 +444,8 @@ class TargetGateway:
         self.captures: dict[str, Capture] = {}
         self.refusals: Counter[str] = Counter()
         self.sent = 0
+        #: Method and path of everything asked for, including what was refused.
+        self.attempted: set[tuple[str, str]] = set()
 
     @property
     def actor(self) -> str:
@@ -397,8 +481,58 @@ class TargetGateway:
         """Open a page in the browser and return the report of what it did."""
         return self._perform(_Wanted("GET", url, identity, view="browser"))
 
+    def send_together(  # noqa: PLR0913 - the parts of one request
+        self,
+        method: str,
+        url: str,
+        *,
+        bodies: Sequence[str],
+        identity: str = "",
+        content_type: str = "",
+        headers: tuple[tuple[str, str], ...] = (),
+    ) -> list[Capture | str]:
+        """Send one request per body at the same moment. Return a capture or an error for each.
+
+        Every request is classified, approved, budgeted and stored on its own. If one of
+        them may not be sent, none is.
+        """
+        wanted = _Wanted(method, url, identity, content_type, "", headers)
+        self._note_attempt(wanted)
+        try:
+            results = self._send_together(wanted, bodies)
+            ended = self._identities is not None and any(
+                isinstance(item, Capture)
+                and self._identities.looks_logged_out(
+                    identity, item.target, item.status_code, item.headers
+                )
+                for item in results
+            )
+            if not identity or not ended:
+                return results
+            self.log_in(identity)
+            return [
+                self._noted(
+                    item,
+                    "the session may have ended before this; it has been renewed. Send them "
+                    "again to find out",
+                )
+                if isinstance(item, Capture)
+                else item
+                for item in results
+            ]
+        except GatewayRefusedError as error:
+            self.refusals[error.code] += 1
+            raise
+
+    def _note_attempt(self, wanted: _Wanted) -> None:
+        try:
+            self.attempted.add((wanted.method, urlsplit(wanted.url).path or "/"))
+        except ValueError:
+            return
+
     def _perform(self, wanted: _Wanted) -> Capture:
         method, identity = wanted.method, wanted.identity
+        self._note_attempt(wanted)
         try:
             capture = self._send(wanted)
             if self._identities is None or not self._identities.looks_logged_out(
@@ -406,7 +540,7 @@ class TargetGateway:
             ) or not identity:
                 return capture
             self.log_in(identity)
-            if method == "POST":
+            if method in BODY_METHODS:
                 # Whether it took effect is unknown, so it is not sent twice unasked.
                 return self._noted(
                     capture,
@@ -438,7 +572,7 @@ class TargetGateway:
         host = self._identities.origin[1]
         mission = self.require_live()
         for _ in range(self._identities.requests_per_login):
-            mission = self._await_budget(None, host=host)
+            mission = self._await_budget((), host=host)
             BudgetGate(self._session, mission).record_request(host=host, at=self._clock())
         self._session.commit()
         failure = ""
@@ -473,20 +607,20 @@ class TargetGateway:
             if (parsed.scheme, parsed.host, parsed.port) != self._identities.origin:
                 raise GatewayRefusedError("identity_not_for_this_origin")
         if (
-            method == "POST"
+            method in BODY_METHODS
             and self._identities is not None
             and self._identities.is_login_path(target)
         ):
             raise GatewayRefusedError("login_path_refused")
 
-    def _send(self, wanted: _Wanted) -> Capture:
-        mission = self.require_live()
+    def _draft(self, wanted: _Wanted, *, burst: str = "") -> tuple[str, HttpCaptureRequest]:
+        """Return the request and the action type it amounts to, or refuse it."""
         method, body = wanted.method, wanted.body
         if wanted.view and self._browser is None:
             raise GatewayRefusedError("browser_not_enabled")
-        if method not in {"GET", "HEAD", "POST"}:
+        if method not in {"GET", "HEAD", *BODY_METHODS}:
             raise GatewayRefusedError("method_not_supported")
-        if method != "POST" and (body or wanted.content_type):
+        if method not in BODY_METHODS and (body or wanted.content_type):
             raise GatewayRefusedError("body_only_allowed_on_post")
         try:
             parts = urlsplit(wanted.url)
@@ -496,6 +630,8 @@ class TargetGateway:
         except (DomainValidationError, ValueError) as error:
             raise GatewayRefusedError("invalid_url") from error
         self._require_usable(wanted, target)
+        if self._refuse_source and _reads_source(wanted):
+            raise GatewayRefusedError("source_code_refused")
         action_type = classify_request(
             target,
             query,
@@ -508,7 +644,7 @@ class TargetGateway:
         try:
             draft = HttpCaptureRequest(
                 action_id=new_action_id(),
-                method=cast('Literal["GET", "HEAD", "POST"]', method),
+                method=cast("HttpMethod", method),
                 target=target,
                 query=query,
                 body=body,
@@ -517,12 +653,71 @@ class TargetGateway:
                 extra_headers=wanted.headers,
                 view=wanted.view,
                 fragment=fragment,
+                burst=burst,
             )
         except DomainValidationError as error:
             raise GatewayRefusedError("invalid_request") from error
+        return action_type, draft
 
+    def _send_together(self, wanted: _Wanted, bodies: Sequence[str]) -> list[Capture | str]:
+        mission = self.require_live()
+        size = len(bodies)
+        if size not in _BURST_SIZES:
+            raise GatewayRefusedError("burst_size_not_allowed")
+        if size > mission.budget.requests_per_minute_per_domain:
+            raise GatewayRefusedError("burst_exceeds_rate")
+        group = new_identifier()
+        drafts = [
+            self._draft(replace(wanted, body=body), burst=f"{group}:{position}/{size}")
+            for position, body in enumerate(bodies, start=1)
+        ]
+        host = normalize_target(drafts[0][1].target).host
+        actions: list[Action] = []
+        try:
+            pending = []
+            for action_type, draft in drafts:
+                # Reading the same thing many times at once is an attempt at something.
+                kind = _EXPLOIT if action_type == _PROBE else action_type
+                pending.append(self._propose(mission, kind, draft))
+                actions.append(pending[-1].entity)
+            mission = self._await_budget(pending, host=host, count=size)
+            queued = [self._authorize(item) for item in pending]
+        except GatewayRefusedError:
+            self._cancel_open(actions)
+            raise
+        now = self._clock()
+        for _ in queued:
+            BudgetGate(self._session, mission).record_request(host=host, at=now)
+        self._session.commit()
+        requests = [
+            replace(draft, action_id=action.id)
+            for (_kind, draft), action in zip(drafts, queued, strict=True)
+        ]
+        try:
+            results = self._coordinator.capture_together(requests, limits=self._limits, at=now)
+        except HttpCaptureError as error:
+            self._session.rollback()
+            self._cancel_open(actions)
+            raise GatewayRefusedError(str(error) or "capture_refused") from error
+        for action in queued:
+            self._record_usage(mission, action, at=now)
+        self._session.commit()
+        outcomes = [
+            self._kept(request, result)
+            if result.evidence is not None
+            else result.error_code or "capture_failed"
+            for request, result in zip(requests, results, strict=True)
+        ]
+        if not any(isinstance(item, Capture) for item in outcomes):
+            raise GatewayRefusedError(str(outcomes[0]))
+        return outcomes
+
+    def _send(self, wanted: _Wanted) -> Capture:
+        mission = self.require_live()
+        action_type, draft = self._draft(wanted)
+        target = draft.target
         pending = self._propose(mission, action_type, draft)
-        mission = self._await_budget(pending, host=normalize_target(target).host)
+        mission = self._await_budget((pending,), host=normalize_target(target).host)
         queued = self._authorize(pending)
         now = self._clock()
         BudgetGate(self._session, mission).record_request(
@@ -541,41 +736,50 @@ class TargetGateway:
             self._session.rollback()
             self._cancel(self._stored(queued))
             raise GatewayRefusedError(str(error) or "capture_refused") from error
-        UsageSampleRepository(self._session).add(
-            UsageSample(
-                engagement_id=mission.engagement_id,
-                kind=UsageKind.TARGET_COMMAND,
-                recorded_at=now,
-                action_id=queued.id,
-                engine=ENGINE_NAME,
-            )
-        )
+        self._record_usage(mission, queued, at=now)
         for moment in [] if page is None else page.sent_at[1:]:
             # The first was charged before the visit, like any other request.
             BudgetGate(self._session, mission).record_request(
                 host=normalize_target(target).host, at=moment or now
             )
         self._session.commit()
-        if result.evidence is None or result.response is None:
+        if result.evidence is None:
             raise GatewayRefusedError(result.error_code or "capture_failed")
+        return self._kept(request, result)
 
+    def _record_usage(self, mission: Mission, action: Action, *, at: datetime) -> None:
+        UsageSampleRepository(self._session).add(
+            UsageSample(
+                engagement_id=mission.engagement_id,
+                kind=UsageKind.TARGET_COMMAND,
+                recorded_at=at,
+                action_id=action.id,
+                engine=ENGINE_NAME,
+            )
+        )
+
+    def _kept(self, request: HttpCaptureRequest, result: HttpCaptureResult) -> Capture:
+        """Return a stored response as the model may see it, and remember it."""
+        if result.evidence is None or result.response is None:  # pragma: no cover - checked
+            raise GatewayRefusedError("capture_failed")
         self.sent += 1
         shown, masked_body = redact(_body_text(result.response))
         headers = tuple((name, redact(value)[0]) for name, value in result.response.headers)
         capture = Capture(
             evidence_id=result.evidence.metadata.evidence_id,
-            method=method,
-            target=target,
-            query=query,
+            method=request.method,
+            target=request.target,
+            query=request.query,
             status_code=result.response.status_code,
             headers=headers,
             body=shown,
             masked=masked_body,
-            identity=wanted.identity,
-            request_body=body,
+            identity=request.identity,
+            request_body=request.body,
             request_headers=request.extra_headers,
             view=request.view,
             fragment=request.fragment,
+            burst=request.burst,
         )
         self.captures[capture.evidence_id] = capture
         return capture
@@ -671,6 +875,7 @@ class TargetGateway:
                 "method": request.method,
                 "identity": request.identity,
                 "view": request.view,
+                "burst": request.burst,
                 "header_names": [name for name, _value in request.extra_headers],
                 "body_sha256": (
                     hashlib.sha256(request.body.encode()).hexdigest() if request.body else ""
@@ -687,21 +892,25 @@ class TargetGateway:
         self._session.commit()
         return stored
 
-    def _await_budget(self, stored: Stored[Action] | None, *, host: str) -> Mission:
+    def _await_budget(
+        self, waiting: Iterable[Stored[Action]], *, host: str, count: int = 1
+    ) -> Mission:
         """Wait out the per-minute rate; stop on any ceiling that waiting cannot fix."""
+        held = tuple(waiting)
         while True:
             try:
                 mission = self.require_live()
             except HuntHaltedError:
-                self._cancel(stored)
+                self._cancel(*held)
                 raise
-            decision = BudgetGate(self._session, mission).permits_request(
-                host=host, at=self._clock()
-            )
-            if decision.allowed:
+            gate, now = BudgetGate(self._session, mission), self._clock()
+            if gate.remaining_requests(host=host, at=now) >= count:
                 return mission
-            if decision.reason != "domain_rate_limit_reached":
-                self._cancel(stored)
+            decision = gate.permits_request(host=host, at=now)
+            if decision.allowed and gate.sustained_requests(at=now) < count:
+                raise GatewayRefusedError("burst_exceeds_budget")
+            if not decision.allowed and decision.reason != "domain_rate_limit_reached":
+                self._cancel(*held)
                 raise HuntHaltedError(decision.reason)
             # Release the transaction before sleeping so the wait never holds a lock.
             self._session.commit()
@@ -757,10 +966,15 @@ class TargetGateway:
         moved = transition_action(stored.entity, state, at=self._clock())
         return self._actions.save(moved, expected_version=stored.version)
 
-    def _cancel(self, stored: Stored[Action] | None) -> None:
-        if stored is not None:
+    def _cancel(self, *waiting: Stored[Action]) -> None:
+        for stored in waiting:
             self._move(stored, ActionState.CANCELLED)
         self._session.commit()
+
+    def _cancel_open(self, actions: Iterable[Action]) -> None:
+        """Cancel whichever of these have not ended, wherever they got to."""
+        current = [self._stored(action) for action in actions]
+        self._cancel(*(item for item in current if item.entity.state in _OPEN))
 
     def _audit(self, mission: Mission, event_type: str, payload: dict[str, object]) -> None:
         record_audit_event(

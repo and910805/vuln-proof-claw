@@ -32,6 +32,10 @@
   `api_post_request` 送出 `POST`，帳密不會提供給模型，也不會儲存。可加上請求標頭，並可用
   `--browser` 以 Chromium 開啟頁面，頁面只能讀取，不能寫入。需要安裝 `vuln-proof-claw[ai]`，
   請見 `docs/HUNTER.zh-TW.md`。
+- `mission hunt` 可以用獨立的批准類型 `api_patch_request` 送出 `PATCH`，既有的批准預設都不涵蓋；
+  也可以同時送出 2 到 10 個請求來測試限制。主張可以列出它依賴的先前請求。挖掘結束前，程式會列出
+  標的顯示過但模型沒有請求過的位址，仍沒看的會留在報告中。`--no-source` 會拒絕讀取應用程式自身
+  檔案的請求。
 
 ### 安全性
 

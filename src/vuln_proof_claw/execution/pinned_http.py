@@ -14,6 +14,7 @@ from typing import Any, Protocol
 
 from vuln_proof_claw.domain.errors import DomainValidationError
 from vuln_proof_claw.execution.http_capture import (
+    BODY_METHODS,
     CaptureTransportError,
     HttpCaptureLimits,
     HttpCaptureRequest,
@@ -29,6 +30,8 @@ class AddressResolver(Protocol):
 
 
 class HttpConnection(Protocol):
+    def connect(self) -> None: ...
+
     def request(
         self,
         method: str,
@@ -145,8 +148,12 @@ class PinnedHttpTransport:
         limits: HttpCaptureLimits,
         *,
         headers: tuple[tuple[str, str], ...],
+        ready: Callable[[], None] | None = None,
     ) -> HttpCaptureResponse:
-        """Send with these exact headers, inside every boundary of this transport."""
+        """Send with these exact headers, inside every boundary of this transport.
+
+        ``ready`` is called once connected and before the first byte leaves.
+        """
         target = normalize_target(request.target)
         decision = evaluate_scope(target, self._scope, at=_utc_now())
         if not decision.allowed:
@@ -164,11 +171,14 @@ class PinnedHttpTransport:
         started = time.monotonic()
         try:
             with closing(connection):
+                if ready is not None:
+                    connection.connect()
+                    ready()
                 connection.request(
                     request.method,
                     f"{target.path}?{request.query}" if request.query else target.path,
                     headers=dict(headers),
-                    **({"body": request.body.encode()} if request.method == "POST" else {}),
+                    **({"body": request.body.encode()} if request.method in BODY_METHODS else {}),
                 )
                 response = connection.getresponse()
                 declared_length = response.getheader("Content-Length")

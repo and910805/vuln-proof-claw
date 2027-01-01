@@ -22,6 +22,12 @@ from vuln_proof_claw.agent.hunter.llm import (
 )
 
 _SCHEMA_RETRIES: Final = 2
+_TRUNCATION_RETRIES: Final = 2
+_CUT_OFF: Final = (
+    "Your reply was longer than one reply may be and was cut off. The tool calls answered "
+    "here were carried out. Anything after them was not received. Send the rest again, at "
+    "most four calls in one reply."
+)
 _CONTINUE_NUDGE: Final = (
     "You stopped without ending the task. If the work is complete, call the tool that ends "
     "it. Otherwise continue with your next tool call."
@@ -91,6 +97,7 @@ def run_loop(  # noqa: PLR0911, PLR0912, PLR0913 - one return per named ending
     messages: list[dict[str, Any]] = [{"role": "user", "content": opening}]
     prompt_estimate = _estimate(system, opening)
     schema_failures = 0
+    truncations = 0
     nudged = False
     for turn_index in range(1, max_turns + 1):
         try:
@@ -112,6 +119,7 @@ def run_loop(  # noqa: PLR0911, PLR0912, PLR0913 - one return per named ending
         match turn.stop_reason:
             case "tool_use":
                 nudged = False
+                truncations = 0
                 messages.append({"role": "assistant", "content": turn.content})
                 try:
                     results, ended = _answer(turn.tool_calls, handle)
@@ -142,11 +150,44 @@ def run_loop(  # noqa: PLR0911, PLR0912, PLR0913 - one return per named ending
                 return LoopResult(
                     Outcome.REFUSED, turn_index, turn.refusal_category or "unspecified"
                 )
+            case "max_tokens" if truncations < _TRUNCATION_RETRIES:
+                truncations += 1
+                try:
+                    results = _keep_whole_calls(turn, messages, handle)
+                except HuntHaltedError as error:
+                    return LoopResult(Outcome.HALTED, turn_index, error.code)
+                messages.append(
+                    {"role": "user", "content": [*results, {"type": "text", "text": _CUT_OFF}]}
+                )
+                prompt_estimate += _estimate(*(str(item["content"]) for item in results))
             case "max_tokens" | "model_context_window_exceeded":
                 return LoopResult(Outcome.OUTPUT_TRUNCATED, turn_index, turn.stop_reason)
             case other:
                 return LoopResult(Outcome.UNEXPECTED_STOP, turn_index, other)
     return LoopResult(Outcome.MAX_TURNS, max_turns)
+
+
+def _keep_whole_calls(
+    turn: ModelTurn, messages: list[dict[str, Any]], handle: Callable[[ToolCall], ToolReply]
+) -> list[dict[str, Any]]:
+    """Carry out the calls that arrived whole and drop the one that was being written.
+
+    The last call may be incomplete in a way that still parses, so it is never used. With
+    no whole call before it, nothing of the reply is kept. An ending is not honoured: the
+    reply it came in was not finished.
+    """
+    whole = turn.tool_calls[:-1]
+    if not whole:
+        return []
+    last = turn.tool_calls[-1].id
+    content = list(turn.content)
+    cut = next(index for index, block in enumerate(content) if _field(block, "id") == last)
+    messages.append({"role": "assistant", "content": content[:cut]})
+    return _answer(whole, handle)[0]
+
+
+def _field(block: Any, name: str) -> object:
+    return block.get(name) if isinstance(block, dict) else getattr(block, name, None)
 
 
 def _answer(

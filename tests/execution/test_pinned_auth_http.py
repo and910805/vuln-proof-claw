@@ -57,6 +57,9 @@ class FakeConnection:
     requests: list[dict[str, Any]] = field(default_factory=list)
     closed: bool = False
 
+    def connect(self) -> None:
+        return
+
     def request(
         self,
         method: str,
