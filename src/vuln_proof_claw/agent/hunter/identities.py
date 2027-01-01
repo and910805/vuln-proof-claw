@@ -7,7 +7,9 @@ neither the model nor the evidence chain sees one.
 
 from __future__ import annotations
 
+import json
 import re
+import secrets
 import ssl
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +26,8 @@ from vuln_proof_claw.agent.authsession import (
     IdentitySessions,
     ProbeError,
 )
-from vuln_proof_claw.config.identities import IdentityBundle, ResolvedCredential
+from vuln_proof_claw.agent.hunter.tokens import SignedToken, read_token
+from vuln_proof_claw.config.identities import IdentityBundle, LoginFlow, ResolvedCredential
 from vuln_proof_claw.domain.errors import DomainValidationError
 from vuln_proof_claw.execution.http_capture import (
     BODY_METHODS,
@@ -49,6 +52,11 @@ _COOKIE_VALUE: Final = re.compile(r"^([^=;]+)=[^;]*")
 #: what it claims stays readable.
 _SIGNED_TOKEN: Final = re.compile(rb"\b(eyJ[\w-]{8,}\.[\w-]{8,})\.[\w-]{16,}")
 _UNAUTHENTICATED: Final = 401
+#: Written by the model where a new account needs a password. The transport fills it in, so
+#: the password is neither shown to the model nor stored.
+NEW_PASSWORD: Final = "{{new-password}}"  # noqa: S105 - a placeholder
+_WRONG_PASSWORD: Final = "{{wrong-password}}"  # noqa: S105 - a placeholder
+_USERNAME: Final = re.compile(r"\{\{username:([^{}]{1,64})\}\}")
 _REDIRECTS: Final = range(300, 400)
 
 
@@ -74,6 +82,7 @@ class HuntIdentities:
     ) -> None:
         self._bundle = bundle
         self._login = bundle.login
+        self._credentials = credentials
         self.origin = origin_of(bundle.base_url)
         self.base_url = bundle.base_url
         self.sessions = IdentitySessions(
@@ -88,11 +97,56 @@ class HuntIdentities:
         )
         self.logins: dict[str, int] = {}
         self.failures: dict[str, str] = {}
+        #: Logins with a wrong password so far, for each account.
+        self.wrong_logins: dict[str, int] = {}
+        #: Every session cookie value issued, for judging how they are made. Never shown.
+        self.issued: dict[str, list[str]] = {}
         self._confirmed_denials: set[tuple[str, str, str]] = set()
+        #: Successful requests of this run that may have changed an account's rights.
+        self.rights_changes: list[str] = []
 
     @property
     def names(self) -> tuple[str, ...]:
         return tuple(item.name for item in self._bundle.identities if item.credentials)
+
+    @property
+    def login(self) -> LoginFlow | None:
+        return self._login
+
+    @property
+    def stand_ins(self) -> dict[str, str]:
+        """Return each account kept back for the verifier, and whom it may replace."""
+        return {
+            item.name: item.stands_in_for for item in self._bundle.identities if item.stands_in_for
+        }
+
+    def username(self, name: str) -> str:
+        """Return the account's own name on the target, or nothing if it has none here."""
+        credential = self._credentials.get(name)
+        return "" if credential is None else credential.username.get_secret_value()
+
+    def tokens(self) -> list[SignedToken]:
+        """Return the signed tokens that the current sessions hold."""
+        found: list[SignedToken] = []
+        for name in self.names:
+            for header, value in self.sessions.cookie_header(name):
+                pairs = (
+                    [pair.partition("=")[::2] for pair in value.split("; ")]
+                    if header == "cookie"
+                    else [("", value.removeprefix("Bearer "))]
+                )
+                for cookie, text in pairs:
+                    token = read_token(text, cookie=cookie)
+                    if token is not None:
+                        found.append(token)
+        return found
+
+    def _remember_issued(self, name: str) -> None:
+        for header, value in self.sessions.cookie_header(name):
+            for pair in value.split("; ") if header == "cookie" else ():
+                cookie, _, text = pair.partition("=")
+                if read_token(text) is None:
+                    self.issued.setdefault(cookie, []).append(text)
 
     @property
     def requests_per_login(self) -> int:
@@ -104,7 +158,7 @@ class HuntIdentities:
             f"- {item.name} (role: {item.role})"
             + (f", owns: {', '.join(item.owns)}" if item.owns else "")
             for item in self._bundle.identities
-            if item.credentials
+            if item.credentials and item.stands_in_for is None
         ]
 
     def is_login_path(self, target: str) -> bool:
@@ -130,6 +184,7 @@ class HuntIdentities:
         ) as error:
             self.failures[name] = str(error)
             raise IdentityLoginError(self.failures[name]) from error
+        self._remember_issued(name)
 
     def looks_logged_out(
         self, name: str, target: str, status: int, headers: tuple[tuple[str, str], ...]
@@ -172,6 +227,11 @@ class HuntIdentities:
         self._confirmed_denials.add((name, target, str(status)))
 
 
+def login_attempt_body(login: LoginFlow, account: str, invented: str) -> str:
+    """Return a login with a wrong password, with placeholders where a real value goes."""
+    return login.render(f"{{{{username:{account}}}}}" if account else invented, _WRONG_PASSWORD)
+
+
 class IdentityTransport(PinnedHttpTransport):
     """The pinned transport, able to carry a body and a named identity's session."""
 
@@ -186,13 +246,39 @@ class IdentityTransport(PinnedHttpTransport):
     ) -> None:
         super().__init__(scope, ssl_context=ssl_context)
         self._identities = identities
+        # Letters, digits and a hyphen, so that it needs no escaping in any kind of body.
+        self._new_password = f"Aa1-{secrets.token_hex(12)}"
+        self._wrong_password = f"Wrong1-{secrets.token_hex(8)}"
+
+    def _filled(self, request: HttpCaptureRequest) -> HttpCaptureRequest:
+        """Put the real values where the recorded request has a placeholder.
+
+        An account's name and a wrong password are only ever sent to the login address.
+        """
+        body = request.body.replace(NEW_PASSWORD, self._new_password)
+        identities = self._identities
+        if identities is not None and identities.is_login_path(request.target):
+            body = body.replace(_WRONG_PASSWORD, self._wrong_password)
+            for name in _USERNAME.findall(body):
+                value = identities.username(name)
+                if not value:
+                    continue
+                value = (
+                    json.dumps(value)[1:-1]
+                    if request.content_type == "application/json"
+                    else quote(value, safe="")
+                )
+                body = body.replace(f"{{{{username:{name}}}}}", value)
+        return request if body == request.body else replace(request, body=body)
 
     def send(
         self, request: HttpCaptureRequest, limits: HttpCaptureLimits
     ) -> HttpCaptureResponse:
         headers = self._headers_for(request)
         before = self._secrets()
-        return self._received(request, self._exchange(request, limits, headers=headers), before)
+        return self._received(
+            request, self._exchange(self._filled(request), limits, headers=headers), before
+        )
 
     def send_together(
         self, requests: Sequence[HttpCaptureRequest], limits: HttpCaptureLimits
@@ -217,7 +303,9 @@ class IdentityTransport(PinnedHttpTransport):
                 released = True
 
             try:
-                return self._exchange(item[0], limits, headers=item[1], ready=ready)
+                return self._exchange(
+                    self._filled(item[0]), limits, headers=item[1], ready=ready
+                )
             except BrokenBarrierError:
                 return CaptureTransportError("burst_could_not_start")
             except Exception as error:  # noqa: BLE001 - each request fails on its own
@@ -255,19 +343,19 @@ class IdentityTransport(PinnedHttpTransport):
         return headers
 
     def _secrets(self) -> tuple[str, ...]:
-        return () if self._identities is None else tuple(self._identities.sessions.secrets())
+        held = () if self._identities is None else self._identities.sessions.secrets()
+        return (*held, self._new_password)
 
     def _received(
         self, request: HttpCaptureRequest, response: HttpCaptureResponse, before: tuple[str, ...]
     ) -> HttpCaptureResponse:
         """Keep a renewed session and mask every session value, old and new."""
-        if self._identities is None:
-            return response
-        sessions = self._identities.sessions
-        if request.identity:
-            sessions.keep_current(request.identity, response.headers)
-        secrets = sorted({*before, *sessions.secrets()}, key=len, reverse=True)
-        return mask_secrets(response, secrets, issued_to_identity=bool(request.identity))
+        if self._identities is not None and request.identity:
+            self._identities.sessions.keep_current(request.identity, response.headers)
+        masked = sorted({*before, *self._secrets()}, key=len, reverse=True)
+        # A wrong password that works anyway would hand out a real session.
+        ours = bool(request.identity) or _WRONG_PASSWORD in request.body
+        return mask_secrets(response, masked, issued_to_identity=ours)
 
 
 def mask_secrets(
@@ -297,10 +385,12 @@ def mask_secrets(
 
 __all__ = [
     "LANDED_ON",
+    "NEW_PASSWORD",
     "SESSION_MASK",
     "HuntIdentities",
     "IdentityLoginError",
     "IdentityTransport",
+    "login_attempt_body",
     "mask_secrets",
     "origin_of",
 ]

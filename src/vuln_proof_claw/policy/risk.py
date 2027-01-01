@@ -37,6 +37,8 @@ ACTION_RISK_LEVELS: Final = MappingProxyType(
         "api_post_request": RiskLevel.L2,
         # Separate for the same reason: a POST usually adds a record, a PATCH changes one.
         "api_patch_request": RiskLevel.L2,
+        # Creates an account on the target with a password chosen here.
+        "account_signup": RiskLevel.L2,
         "password_test": RiskLevel.L2,
         "file_upload": RiskLevel.L2,
         "post_exploitation": RiskLevel.L3,

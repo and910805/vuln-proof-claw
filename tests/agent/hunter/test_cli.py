@@ -28,11 +28,17 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[World, N
     next(engines, None)
 
 
-def _hunt(world: World, monkeypatch: pytest.MonkeyPatch, *steps: Step) -> tuple[int, str]:
+def _hunt(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    *steps: Step,
+    options: tuple[str, ...] = ("--no-fixed-checks",),
+) -> tuple[int, str]:
     model = ScriptedModel(*steps)
     monkeypatch.setattr(_MODULE, "AnthropicModel", lambda *_args, **_options: model)
     result = CliRunner().invoke(
-        command_line, ["mission", "hunt", world.mission.id, "--entry", world.lab.base, "--json"]
+        command_line,
+        ["mission", "hunt", world.mission.id, "--entry", world.lab.base, "--json", *options],
     )
     return result.exit_code, result.stdout
 
@@ -45,6 +51,19 @@ def test_completed_hunt_exits_zero(world: World, monkeypatch: pytest.MonkeyPatch
     assert document["schema_version"] == "hunt-v1"
     assert document["complete"] is True
     assert document["requests_sent"] == 1
+
+
+def test_fixed_checks_run_without_the_model_asking(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, output = _hunt(world, monkeypatch, get(world.lab.base), finish(), finish(), options=())
+
+    assert code == 0
+    document = json.loads(output)
+    # The model sent nothing at all, and the run is still not counted as empty.
+    assert document["requests_sent"] > 1
+    assert document["outcome"] == "finished"
+    assert any("/env" in item["text"] for item in document["observations"])
 
 
 def test_interrupted_hunt_has_its_own_exit_code(

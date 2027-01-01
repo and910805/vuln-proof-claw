@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -160,3 +161,12 @@ def test_leaving_an_address_out_with_a_reason_settles_it(world: World) -> None:
     result = world.hunt(ScriptedModel(get(world.lab.base), leave), coverage_checks=0).run()
 
     assert result.coverage.gaps == ()
+
+
+def test_an_error_page_that_repeats_its_own_address_is_no_mention() -> None:
+    missing = replace(
+        _page('{"path": "/api/guess", "see": "/api/help"}', "/api/guess"), status_code=404
+    )
+    assert coverage_of([missing], set(), has_accounts=False).never_requested == ("/api/help",)
+    found = coverage_of([], set(), has_accounts=False, found=[("GET", "/api/orders/7")])
+    assert found.never_requested == ("/api/orders/{}",)

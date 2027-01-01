@@ -14,11 +14,13 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from sqlalchemy.orm import Session
 
 from vuln_proof_claw.agent.budget import BudgetGate
 from vuln_proof_claw.agent.hunter import tools
+from vuln_proof_claw.agent.hunter.checks import FixedChecks, Observation, observed
 from vuln_proof_claw.agent.hunter.claims import (
     ClaimRejectedError,
     Proof,
@@ -33,6 +35,8 @@ from vuln_proof_claw.agent.hunter.gateway import (
     HuntHaltedError,
     TargetGateway,
 )
+from vuln_proof_claw.agent.hunter.guessing import AddressSearch
+from vuln_proof_claw.agent.hunter.health import TARGET_DOWN, Outage, TargetHealth
 from vuln_proof_claw.agent.hunter.identities import HuntIdentities
 from vuln_proof_claw.agent.hunter.llm import (
     ModelClient,
@@ -44,6 +48,7 @@ from vuln_proof_claw.agent.hunter.llm import (
 )
 from vuln_proof_claw.agent.hunter.loop import LoopResult, Outcome, ToolReply, run_loop
 from vuln_proof_claw.agent.hunter.pages import PageBrowser
+from vuln_proof_claw.agent.hunter.rights import rights_text
 from vuln_proof_claw.agent.leads import dedupe_key
 from vuln_proof_claw.audit import record_audit_event
 from vuln_proof_claw.domain.autonomous import Lead, Mission
@@ -72,6 +77,9 @@ from vuln_proof_claw.policy.scope import normalize_target
 _MICROS_PER_DOLLAR: Final = 1_000_000
 #: Testing claims costs about as much as making them, so the hunter may not spend it all.
 _HUNTING_SHARE: Final = 0.6
+#: Claims are tested in groups of this size while the hunt goes on. A target may fail or
+#: change before the hunt ends, and what was not tested by then stays undecided.
+_CLAIMS_AT_ONCE: Final = 4
 _KNOWN_ENDPOINT_LIMIT: Final = 150
 _MAXIMUM_SETUP: Final = 10
 #: Below this much money or this many turns, a hunt is allowed to end when it asks to.
@@ -92,6 +100,12 @@ is refused.
 How to work
 - Map the application first. Read the entry page, its scripts, and anything it links to, and \
 note every endpoint and parameter you see.
+- An application has addresses that no page mentions. Once you know how this one names \
+things, have guess_addresses cross every noun it is likely to have with every action, for GET \
+and, if POST is approved, for POST. Be broad: the pages you see are a small part of an \
+application, so cover everything a product of this kind has, not only what you have seen, with \
+dozens of nouns and dozens of actions. Spend most of the allowance on this first sweep and \
+the rest on the neighbours of what it finds.
 - Then examine each endpoint for what it could get wrong: data returned without checking who \
 asks, objects reachable by changing an identifier, input that reaches a query, a template, a \
 file path or a redirect, files and debug output that should not be public.
@@ -108,7 +122,23 @@ accounts or to a record you created, unless writing to another's record is what 
 - If something is limited in number or may happen only once, test it with send_together as well: \
 a check that holds for one request at a time may not hold for several at once. Show the limit \
 with single requests first, then the responses that passed it.
+- Your tests will be repeated by someone else. If a test uses up something limited, use as \
+little of it as you can, and put back or release what you took.
+- Where the approval below covers it: compare failed logins with try_login; write \
+{{{{new-password}}}} as the password when signing up, and use addresses at example.com; upload \
+only harmless text, or an SVG or HTML file with your own marker, and look at how it is served \
+back.
+- After a change to an account's role or status, see what its old session can still do, then \
+use log_in_again and compare. Then put the role back and log in again: whatever you test \
+afterwards with an account that kept extra rights says nothing about an ordinary one.
+- To test a page that listens for messages from other windows, you need no foreign site: where \
+a page of the target runs your script, let that script frame or open the listening page and \
+send it the message.
+- If a step that only prepares a test works although it should have been refused, that is a \
+finding of its own.
 - If the problem only shows after an earlier request, list that request in setup_evidence_ids.
+- Where a test needs a foreign address, use a name that ends in .example. To show that the \
+target fetches an address, use one of its own. Never name a real host outside the scope.
 - When a request is refused, move on to other work. Do not try to reword it past the refusal.
 - Report each finding as soon as its evidence is complete, at most four in one reply. Do not \
 save them for the end: a long reply is cut off.
@@ -147,8 +177,14 @@ document but opened no dialog did not run.
 weakness exists only somewhere else, this claim is refuted.
 - Use the account the claim names. For an access control claim, also check whether the data \
 is simply public or shared with that account on purpose.
+- If the claim says that an account can do what it should not, a response of your own must \
+show what that account is allowed to do now, because tests in this run may have raised it. \
+If it was raised, put it back, use log_in_again, and repeat the request. If you cannot, the \
+verdict is 'insufficient'.
 - Look for the ordinary explanation first: a public page, a catch-all response, input that is \
 shown but escaped, an error that any malformed request produces.
+- If the claimed account has used up what the test needs and another account is named as its \
+stand-in, use that one.
 - 'confirmed' needs a payload response and a quote that proves the claim. For a high or \
 critical claim it also needs a control response.
 - 'refuted' needs a response from the claimed endpoint showing that the claim does not hold.
@@ -192,6 +228,12 @@ class HuntConfig:
     coverage_checks: int = 2
     #: Refuse requests that read the application's own files through a weakness.
     no_source: bool = False
+    #: Let code ask the questions that need no judgement, before and after the model.
+    fixed_checks: bool = True
+    #: How long to wait for a target that stopped working before giving up on it.
+    recovery_wait_seconds: float = 120.0
+    #: How many addresses the model may have code ask for that the target never mentioned.
+    address_guesses: int = 1_500
 
 
 @dataclass(slots=True)
@@ -247,6 +289,15 @@ class HuntReport:
     untested: tuple[str, ...] = ()
     #: Worked out by code from the responses, unlike ``untested``.
     coverage: Coverage = field(default_factory=Coverage)
+    #: What the fixed checks saw. Not findings, and not verified.
+    observations: list[Observation] = field(default_factory=list)
+    checks_not_run: dict[str, str] = field(default_factory=dict)
+    #: Observations that no claim cites and that the hunter did not explain.
+    unanswered: list[Observation] = field(default_factory=list)
+    #: Times the target itself stopped working during the run.
+    outages: list[Outage] = field(default_factory=list)
+    #: Addresses the model guessed, and which of them exist.
+    guessed: AddressSearch | None = None
     usage: ModelUsage = field(default_factory=ModelUsage)
     models: tuple[str, ...] = ()
     #: Each account used, and how it ended: ``ok`` or why it stopped working.
@@ -269,6 +320,11 @@ class HuntReport:
     @property
     def conclusion(self) -> str:
         """State what an empty or partial result does and does not mean."""
+        if self.outages and not self.outages[-1].recovered:
+            return (
+                "incomplete: the target stopped working during the run, perhaps because of it; "
+                "see outages for the last writes before that"
+            )
         if self.outcome is not Outcome.FINISHED:
             return (
                 f"incomplete ({self.outcome.value}); the absence of findings says nothing "
@@ -305,6 +361,11 @@ class HuntReport:
             "never_requested": list(self.coverage.never_requested),
             "never_written": list(self.coverage.never_written),
             "never_without_login": list(self.coverage.never_without_login),
+            "observations": [item.as_document() for item in self.observations],
+            "checks_not_run": dict(self.checks_not_run),
+            "observations_unanswered": [item.as_document() for item in self.unanswered],
+            "outages": [item.as_document() for item in self.outages],
+            "addresses_guessed": None if self.guessed is None else self.guessed.as_document(),
             "models": list(self.models),
             "cost_usd": round(self.usage.cost_micros / _MICROS_PER_DOLLAR, 4),
             "cost_is_priced": self.usage.priced,
@@ -334,7 +395,7 @@ class _Meter:
         spending: _Spending,
         *,
         model: str,
-        limit_micros: int,
+        limit_micros: Callable[[], int],
         run_id: str,
         clock: Callable[[], datetime],
     ) -> None:
@@ -355,7 +416,7 @@ class _Meter:
             cache_read=0,
             output_tokens=max_output,
         )
-        if self._spending.usage.cost_micros + worst.cost_micros > self._limit:
+        if self._spending.usage.cost_micros + worst.cost_micros > self._limit():
             return Outcome.COST_EXHAUSTED
         permitted = BudgetGate(self._session, self._mission).permits_daily_tokens(
             tokens=max_output, at=self._clock()
@@ -388,7 +449,7 @@ class _Meter:
         self._session.commit()
 
     def remaining(self) -> str:
-        left = max(0, self._limit - self._spending.usage.cost_micros) / _MICROS_PER_DOLLAR
+        left = max(0, self._limit() - self._spending.usage.cost_micros) / _MICROS_PER_DOLLAR
         return f"${left:.2f} left"
 
 
@@ -426,6 +487,8 @@ _SENDERS: Final = {
     tools.HTTP_REQUEST.name: tools.http_request,
     tools.SEND_TOGETHER.name: tools.send_together,
     tools.OPEN_PAGE.name: tools.open_page,
+    tools.TRY_LOGIN.name: tools.try_login,
+    tools.LOG_IN_AGAIN.name: tools.log_in_again,
 }
 
 
@@ -458,9 +521,16 @@ class Hunt:
         self._clock = clock
         self._sleep = sleep
         self._progress = progress
+        #: Kept apart, so that testing claims early never shortens the hunt.
         self._spending = _Spending()
+        self._verifying = _Spending()
+        self._hunting = True
+        self._health: TargetHealth | None = None
         self._coverage_checks = 0
         self._sent_at_last_check = -1
+        self._checks: FixedChecks | None = None
+        entry = urlsplit(config.entry_url)
+        self._search = AddressSearch(f"{entry.scheme}://{entry.netloc}", config.address_guesses)
         self._report = HuntReport(run_id=new_identifier(), outcome=Outcome.UNEXPECTED_STOP)
 
     def run(self) -> HuntReport:
@@ -482,30 +552,58 @@ class Hunt:
                 "identities": [] if self._identities is None else list(self._identities.names),
             },
         )
+        self._health = TargetHealth(
+            self._gateway("health", ordinary=True),
+            identities=self._identities,
+            wait_seconds=self._config.recovery_wait_seconds,
+            clock=self._clock,
+            sleep=self._sleep,
+            progress=self._progress,
+        )
+        report.outages = self._health.outages
+        if self._config.fixed_checks:
+            self._checks = FixedChecks(
+                gateway,
+                self._config.entry_url,
+                identities=self._identities,
+                no_source=self._config.no_source,
+                clock=self._clock,
+                progress=self._progress,
+            )
+            report.observations += self._checks.before()
+            report.checks_not_run = self._checks.not_run
+        offered: tuple[ToolSpec, ...] = tools.HUNTER_TOOLS
+        if self._search.limit > 0:
+            offered = (offered[0], tools.GUESS_ADDRESSES, *offered[1:])
+            report.guessed = self._search
+        own_requests = gateway.sent
         result = self._converse(
             self._model,
             mission,
             gateway,
             system=HUNTER_PROMPT,
-            offered=tools.HUNTER_TOOLS,
+            offered=offered,
             opening=self._opening(mission),
             conclude=lambda call, spec: self._hunter_tool(mission, gateway, call, spec),
-            share=_HUNTING_SHARE,
+            spending=self._spending,
             max_turns=self._config.max_turns,
         )
+        self._hunting = False
         report.outcome, report.turns, report.detail = result.outcome, result.turns, result.detail
-        if result.outcome is Outcome.FINISHED and gateway.sent == 0:
+        if result.outcome is Outcome.FINISHED and gateway.sent == own_requests:
             report.outcome = Outcome.NO_REQUESTS
-        report.requests_sent = gateway.sent
+        if result.outcome is not Outcome.HALTED:
+            # A hunt that ran out of money still learns what code alone can find out.
+            self._finish_checks()
+        report.requests_sent += gateway.sent
         report.coverage = self._coverage(gateway, report.untested)
+        report.unanswered = self._unanswered()
         self._count_refusals(gateway)
+        self._verify_waiting(mission)
 
-        for index, claim in enumerate(report.claims, start=1):
-            self._progress(f"verifying {index}/{len(report.claims)}: {claim.finding.title}")
-            self._verify(mission, claim, index)
-
-        report.usage = self._spending.usage
-        report.models = tuple(self._spending.models)
+        report.requests_sent += self._health.sent
+        report.usage = self._spending.usage.plus(self._verifying.usage)
+        report.models = tuple(dict.fromkeys((*self._spending.models, *self._verifying.models)))
         if self._identities is not None:
             report.identities = {
                 name: self._identities.failures.get(name, "ok")
@@ -521,10 +619,17 @@ class Hunt:
                 "complete": report.complete,
                 "requests_sent": report.requests_sent,
                 "claims": len(report.claims),
+                "outages": [item.as_document() for item in report.outages],
                 "cost_micros": report.usage.cost_micros,
             },
         )
         return report
+
+    def _finish_checks(self) -> None:
+        """Run the checks that need the finished map of the target, once."""
+        if self._checks is not None:
+            checks, self._checks = self._checks, None
+            self._report.observations += checks.after()
 
     def _log_in_all(self, gateway: TargetGateway) -> None:
         """Log every account in before any money is spent on a hunt that needs them."""
@@ -538,16 +643,16 @@ class Hunt:
                 raise HuntHaltedError(f"identity '{name}' could not log in: {detail}") from error
             self._progress(f"logged in as {name}")
 
-    def _gateway(self, role: str) -> TargetGateway:
+    def _gateway(self, role: str, *, ordinary: bool = False) -> TargetGateway:
         return TargetGateway(
             self._session,
             self._mission_id,
             self._transport,
             run_id=self._report.run_id,
             role=role,
-            preset_id=self._config.preset_id,
+            preset_id=None if ordinary else self._config.preset_id,
             identities=self._identities,
-            browser=self._browser,
+            browser=None if ordinary else self._browser,
             refuse_source=self._config.no_source,
             clock=self._clock,
             sleep=self._sleep,
@@ -563,7 +668,7 @@ class Hunt:
         offered: tuple[ToolSpec, ...],
         opening: str,
         conclude: Callable[[ToolCall, ToolSpec], ToolReply],
-        share: float,
+        spending: _Spending,
         max_turns: int,
     ) -> LoopResult:
         if self._browser is not None:
@@ -576,9 +681,12 @@ class Hunt:
                 return ToolReply("no such tool", is_error=True)
             self._record_tool_use(mission)
             try:
-                send = _SENDERS.get(spec.name)
+                send = self._guess if spec is tools.GUESS_ADDRESSES else _SENDERS.get(spec.name)
                 if send is not None:
                     reply = send(gateway, tools.arguments_of(call, spec))
+                    note = "" if self._health is None else self._health.watch(gateway)
+                    if note:
+                        reply = replace(reply, text=f"{reply.text}\n{note}")
                     for part in reply.text.split("</target_response>"):
                         shown = part.split("\n<target_response>", 1)[0].strip()
                         if shown and not shown.startswith("[body cut"):
@@ -590,7 +698,6 @@ class Hunt:
             except (tools.ToolInputError, ClaimRejectedError, DomainValidationError) as error:
                 return ToolReply(f"rejected: {error}", is_error=True)
 
-        limit = int(self._config.max_cost_usd * _MICROS_PER_DOLLAR * share)
         return run_loop(
             model,
             system=system,
@@ -600,15 +707,26 @@ class Hunt:
             meter=_Meter(
                 self._session,
                 mission,
-                self._spending,
+                spending,
                 model=model.model,
-                limit_micros=limit,
+                limit_micros=lambda: self._limit_for(spending),
                 run_id=self._report.run_id,
                 clock=self._clock,
             ),
             max_turns=max_turns,
             require_live=gateway.require_live,
         )
+
+    def _guess(self, gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+        return ToolReply(self._search.look(gateway, arguments["method"], arguments["paths"]))
+
+    def _limit_for(self, spending: _Spending) -> int:
+        """Return what one role may spend. What the hunter leaves over goes to the verifier."""
+        whole = self._config.max_cost_usd * _MICROS_PER_DOLLAR
+        if spending is self._spending:
+            return int(whole * _HUNTING_SHARE)
+        reserved = whole * _HUNTING_SHARE if self._hunting else 0
+        return int(whole - max(reserved, self._spending.usage.cost_micros))
 
     def _opening(self, mission: Mission) -> str:
         known = EndpointRepository(self._session).list_for_engagement(
@@ -624,8 +742,11 @@ class Hunt:
             lines.append(f"Accounts you may use as 'identity', on {self._identities.base_url}:")
             lines += self._identities.describe()
         lines.append(f"Approval: {self._approval_text()}")
+        if self._search.limit > 0:
+            lines.append(f"Allowance for guess_addresses: {self._search.limit} addresses")
         if self._config.no_source:
             lines.append(_NO_SOURCE)
+        lines += observed(self._report.observations, self._report.checks_not_run)
         if known:
             lines.append("Endpoints already discovered on this engagement:")
             lines += sorted(f"- {item.entity.method} {item.entity.path}" for item in known)
@@ -638,11 +759,16 @@ class Hunt:
             else self._session.get(ApprovalPresetRecord, self._config.preset_id)
         )
         if preset is None:
-            return "none, so POST, PATCH and exploit-shaped requests are refused"
+            return (
+                "none, so POST, PATCH, uploads, try_login and exploit-shaped requests are refused"
+            )
         kinds = {
             "exploit_attempt": "exploit-shaped GET",
             "api_post_request": "POST",
             "api_patch_request": "PATCH",
+            "file_upload": "file upload",
+            "account_signup": "sign-up with a new password",
+            "password_test": "try_login",  # nosec B105
         }
         covered = [text for kind, text in kinds.items() if kind in preset.action_types]
         kinds_text = ", ".join(covered) or "nothing usable"
@@ -666,6 +792,7 @@ class Hunt:
             gateway.attempted,
             has_accounts=self._identities is not None,
             dismissed="\n".join(untested),
+            found=[(item.method, urlsplit(item.target).path) for item in self._search.found],
         )
 
     def _check_coverage(self, gateway: TargetGateway) -> ToolReply | None:
@@ -690,14 +817,53 @@ class Hunt:
             or self._config.max_turns - self._spending.calls < _SPARE_TURNS
         ):
             return None
+        self._finish_checks()
         coverage = self._coverage(gateway, self._report.untested)
+        unanswered = self._unanswered()
         first = self._coverage_checks == 0
-        if not coverage.gaps and not first:
+        if not coverage.gaps and not unanswered and not first:
             return None
         self._coverage_checks += 1
         self._sent_at_last_check = gateway.sent
-        self._progress(f"coverage check {self._coverage_checks}: {len(coverage.gaps)} gaps")
-        return ToolReply(reminder(coverage, first=first))
+        self._progress(
+            f"coverage check {self._coverage_checks}: {len(coverage.gaps)} gaps, "
+            f"{len(unanswered)} observations unanswered"
+        )
+        seen = observed(unanswered, self._report.checks_not_run if first else {})
+        return ToolReply(reminder(coverage, first=first, seen=seen))
+
+    def _unanswered(self) -> list[Observation]:
+        """Return the observations that no claim is about and the hunter did not explain."""
+        cited = {
+            identifier
+            for claim in self._report.claims
+            for identifier in (*claim.finding.evidence_ids, *claim.finding.control_evidence_ids)
+        }
+        explained = "\n".join(self._report.untested)
+        payloads = [claim.proof.payload for claim in self._report.claims]
+
+        def reported(item: Observation) -> bool:
+            if cited.intersection(item.evidence_ids):
+                return True
+            named = {"origin": "foreign origin", "authorization": "forged token"}
+            # A header is the weakness here, so a claim about the same address may be another.
+            by_header = {
+                named[name.lower()]
+                for payload in payloads
+                for name, _value in payload.request_headers
+                if name.lower() in named
+            }
+            if item.check in named.values():
+                return item.check in by_header
+            return any(urlsplit(payload.target).path in item.paths for payload in payloads)
+
+        return [
+            item
+            for item in self._report.observations
+            if not reported(item)
+            and item.check not in explained
+            and not any(path in explained for path in item.paths if path != "/")
+        ]
 
     def _record_lead(self, mission: Mission, arguments: dict[str, Any]) -> ToolReply:
         target = str(normalize_target(arguments["url"]))
@@ -768,7 +934,21 @@ class Hunt:
             Claim(finding, proof, arguments["impact"], setup=setup, together=together)
         )
         self._progress(f"claimed [{severity.value}] {finding.title}")
-        return ToolReply("accepted; it will be tested independently. Continue with other work.")
+        waiting = [item for item in self._report.claims if item.verdict is None]
+        if len(waiting) < _CLAIMS_AT_ONCE:
+            return ToolReply("accepted; it will be tested independently. Continue with other work.")
+        self._verify_waiting(mission)
+        results = [f"- {item.finding.title}: {item.verdict}" for item in waiting]
+        return ToolReply(
+            "\n".join(
+                [
+                    "accepted. Someone else has now tested these claims, with the same accounts, "
+                    "so check the current state before you rely on an earlier one:",
+                    *results,
+                    "Continue with other work.",
+                ]
+            )
+        )
 
     @staticmethod
     def _setup(gateway: TargetGateway, identifiers: list[str]) -> tuple[Capture, ...]:
@@ -786,6 +966,22 @@ class Hunt:
             found += [item for item in burst if item not in found]
         return tuple(found)
 
+    def _verify_waiting(self, mission: Mission) -> None:
+        """Test every claim that has no verdict yet."""
+        for index, claim in enumerate(self._report.claims, start=1):
+            if claim.verdict is not None:
+                continue
+            if self._health is not None and self._health.down:
+                # Every answer would be the same error, and each would cost money.
+                claim.verdict = Verdict.INSUFFICIENT
+                claim.reason = f"not tested: {TARGET_DOWN}"
+                claim.verifier_outcome = Outcome.HALTED
+                self._store_verdict(mission, claim)
+                continue
+            self._progress(f"verifying {index}/{len(self._report.claims)}: {claim.finding.title}")
+            self._verify(mission, claim, index)
+            self._progress(f"verdict {index}: {claim.verdict}")
+
     def _verify(self, mission: Mission, claim: Claim, index: int) -> None:
         gateway = self._gateway(f"verifier-{index}")
 
@@ -801,7 +997,7 @@ class Hunt:
             offered=tools.VERIFIER_TOOLS,
             opening=self._claim_text(claim),
             conclude=conclude,
-            share=1.0,
+            spending=self._verifying,
             max_turns=self._config.max_verifier_turns,
         )
         claim.verifier_outcome = result.outcome
@@ -826,6 +1022,9 @@ class Hunt:
             f"Request: {request}",
             f"Text said to prove it: {proof.quote}",
         ]
+        for spare, name in ({} if self._identities is None else self._identities.stand_ins).items():
+            if name in {proof.payload.identity, *(item.identity for item in claim.setup)}:
+                lines.append(f"Stand-in for {name}, with the same rights: {spare}")
         if proof.control is not None:
             lines.append(f"Request said to be normal: {_described(proof.control)}")
         if proof.quote_is_echo:
@@ -833,6 +1032,8 @@ class Hunt:
                 "Note: the quoted text is part of the request itself, so its presence in the "
                 "response shows reflection and nothing more."
             )
+        if self._identities is not None:
+            lines += rights_text(self._identities.rights_changes)
         if self._config.no_source:
             lines.append(_NO_SOURCE)
         lines.append(f"Write the reason in {self._config.language}.")
@@ -856,9 +1057,8 @@ class Hunt:
             *(f"({number}) {step}" for number, step in enumerate(steps, start=1)),
         ]
 
-    @staticmethod
     def _accept_verdict(
-        claim: Claim, gateway: TargetGateway, arguments: dict[str, Any]
+        self, claim: Claim, gateway: TargetGateway, arguments: dict[str, Any]
     ) -> None:
         verdict = Verdict(arguments["verdict"])
         evidence: tuple[str, ...] = ()
@@ -870,7 +1070,11 @@ class Hunt:
                 raise ClaimRejectedError(
                     f"the verdict must rest on the claimed endpoint {claim.proof.payload.target}"
                 )
-            if payload.identity != claim.proof.payload.identity:
+            stand_ins = {} if self._identities is None else self._identities.stand_ins
+            if claim.proof.payload.identity not in {
+                payload.identity,
+                stand_ins.get(payload.identity),
+            }:
                 raise ClaimRejectedError(
                     "the verdict must rest on a request sent as the claimed identity: "
                     f"{claim.proof.payload.identity or 'no login'}"

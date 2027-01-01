@@ -6,6 +6,7 @@ socket to the server below. Only the model is replaced, by a script of its turns
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from collections.abc import Callable, Generator, Sequence
@@ -52,6 +53,20 @@ _EVIDENCE_ID = re.compile(r"evidence_id: (\S+)")
 
 #: The lab's accounts. Test values that exist only inside the server below.
 PASSWORDS = {"alice": "alice-lab-value", "bob": "bob-lab-value"}
+#: A key in the shape AWS publishes in its own documentation.
+EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
+
+
+def bearer_claims(header: str) -> dict[str, Any]:
+    """Read a bearer token's claims without checking its signature, as a weak target does."""
+    parts = header.removeprefix("Bearer ").split(".")
+    if len(parts) != 3:
+        return {}
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except ValueError:
+        return {}
+    return claims if isinstance(claims, dict) else {}
 
 
 class _Lab(BaseHTTPRequestHandler):
@@ -60,19 +75,39 @@ class _Lab(BaseHTTPRequestHandler):
         sessions: dict[str, str] = self.server.sessions  # type: ignore[attr-defined]
         return sessions.get(found.group(1)) if found else None
 
-    def _reply(self, status: int, body: str, *headers: tuple[str, str]) -> None:
+    def _reply(
+        self,
+        status: int,
+        body: str,
+        *headers: tuple[str, str],
+        kind: str = "text/html; charset=utf-8",
+    ) -> None:
         payload = body.encode()
         self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(payload)))
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(payload)
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    def _broken(self) -> bool:
+        """Answer as an application does whose database calls all fail."""
+        if not self.server.broken or self.path == "/":  # type: ignore[attr-defined]
+            return False
+        self._reply(500, "")
+        return True
 
     def do_POST(self) -> None:
         text = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
         self.server.posted.append((self.path, text))  # type: ignore[attr-defined]
+        if self._broken():
+            return
+        if self.path == "/api/fragile":
+            self.server.broken = True  # type: ignore[attr-defined]
+            self._reply(200, "imported")
+            return
         if self.path == "/login":
             given = json.loads(text)
             if PASSWORDS.get(given["user"]) != given["pass"]:
@@ -83,6 +118,11 @@ class _Lab(BaseHTTPRequestHandler):
             self._reply(200, "welcome", ("Set-Cookie", f"sid={token}; Path=/; HttpOnly"))
         elif self.path == "/api/coupon":
             self._redeem(text)
+        elif self.path == "/signup":
+            self._reply(201, f"account created: {text[:200]}")
+        elif self.path == "/upload":
+            name = re.search(r'filename="([^"]*)"', text)
+            self._reply(200, f"stored /files/{name.group(1) if name else 'nothing'}")
         elif self.path == "/api/find":
             self._reply(200, f"found for {self._user() or 'guest'}: {text}")
         else:
@@ -133,7 +173,12 @@ class _Lab(BaseHTTPRequestHandler):
                 ("Set-Cookie", f"sid={fresh}; Path=/"),
             )
         elif path == "/admin":
-            self._reply(401, "administrators only")
+            # The weakness: the token's claims are read, its signature never checked.
+            claims = bearer_claims(self.headers.get("Authorization", ""))
+            if claims.get("role") == "admin":
+                self._reply(200, "every account, as an administrator sees them")
+            else:
+                self._reply(401, "administrators only")
         elif path == "/home":
             if user is None:
                 self._reply(302, "", ("Location", "/login"))
@@ -143,17 +188,45 @@ class _Lab(BaseHTTPRequestHandler):
             return False
         return True
 
-    def do_GET(self) -> None:
+    def do_GET(self) -> None:  # noqa: PLR0912 - one branch per page the lab serves
         parts = urlsplit(self.path)
         query = parse_qs(parts.query)
         self.server.seen.append(self.path)  # type: ignore[attr-defined]
         self.server.headers_seen.append(dict(self.headers.items()))  # type: ignore[attr-defined]
+        if self._broken():
+            return
         if self._account(parts.path):
             return
         status, body = 200, "<html><title>Shop</title><a href='/api/orders?id=1'></a></html>"
+        extra: tuple[tuple[str, str], ...] = ()
         if parts.path == "/api/orders":
             owner = {"1": "alice", "2": "bob"}.get(query.get("id", [""])[0], "nobody")
             body = f'{{"owner": "{owner}", "national_id": "{EXAMPLE_ID}"}}'
+            # The weakness: whoever asks is told they may read it, credentials and all.
+            origin = self.headers.get("Origin")
+            if origin:
+                extra = (
+                    ("Access-Control-Allow-Origin", origin),
+                    ("Access-Control-Allow-Credentials", "true"),
+                )
+        elif parts.path == "/env":
+            body = f"DATABASE_URL=postgres://app:lab@db/shop\nAWS_KEY={EXAMPLE_KEY}\n"
+        elif parts.path == "/js":
+            body = "<title>js</title><script src='/app.js'></script>"
+        elif parts.path == "/app.js":
+            body = f"const apiKey = \"{EXAMPLE_KEY}\";"
+            self._reply(status, body, kind="application/javascript")
+            return
+        elif parts.path == "/app.js.map":
+            self._reply(
+                200,
+                '{"version": 3, "sources": ["app.ts"], "sourcesContent": ["const x = 1;"]}',
+                kind="application/json",
+            )
+            return
+        elif parts.path == "/goto":
+            self._reply(302, "", ("Location", query.get("next", [""])[0]))
+            return
         elif parts.path == "/api/profile":
             body = f"role={self.server.profile['role']}"  # type: ignore[attr-defined]
         elif parts.path == "/xss":
@@ -184,7 +257,10 @@ class _Lab(BaseHTTPRequestHandler):
             broken = "'" in term
             status = 500 if broken else 200
             body = f"SQL syntax error near {term}" if broken else "no results"
-        self._reply(status, body)
+        self._reply(status, body, *extra)
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
@@ -201,6 +277,9 @@ class Lab:
         self.patched: list[str] = server.patched  # type: ignore[attr-defined]
         self._server: Any = server
 
+    def repair(self) -> None:
+        self._server.broken = False
+
     @property
     def most_at_once(self) -> int:
         return int(self._server.most_at_once)
@@ -214,6 +293,7 @@ def running_lab() -> Generator[Lab, None, None]:
     server.posted = []  # type: ignore[attr-defined]
     server.sessions = {}  # type: ignore[attr-defined]
     server.patched = []  # type: ignore[attr-defined]
+    server.broken = False  # type: ignore[attr-defined]
     server.profile = {"role": "user"}  # type: ignore[attr-defined]
     server.lock = Lock()  # type: ignore[attr-defined]
     server.redeemed = set()  # type: ignore[attr-defined]
@@ -313,8 +393,26 @@ class World:
         self.session.commit()
         return identifier
 
-    def identities(self, **passwords: str) -> HuntIdentities:
+    def identities(
+        self, stand_ins: dict[str, str] | None = None, **passwords: str
+    ) -> HuntIdentities:
         accounts = {**PASSWORDS, **passwords}
+        described: list[dict[str, Any]] = [
+            {
+                "name": name,
+                "credentials": {"username": name, "password": value},
+                "owns": [f"/api/private/{name}"],
+            }
+            for name, value in accounts.items()
+        ]
+        for spare, name in (stand_ins or {}).items():
+            described.append(
+                {
+                    "name": spare,
+                    "credentials": {"username": name, "password": accounts[name]},
+                    "stands_in_for": name,
+                }
+            )
         bundle = IdentityBundle.model_validate(
             {
                 "base_url": self.lab.base,
@@ -323,14 +421,7 @@ class World:
                     "body": '{"user": "{username}", "pass": "{password}"}',
                     "session_cookies": ["sid"],
                 },
-                "identities": [
-                    {
-                        "name": name,
-                        "credentials": {"username": name, "password": value},
-                        "owns": [f"/api/private/{name}"],
-                    }
-                    for name, value in accounts.items()
-                ],
+                "identities": described,
             }
         )
         return HuntIdentities(self.scope, bundle, resolve_credentials(bundle)[0])
@@ -342,13 +433,14 @@ class World:
         identities: HuntIdentities | None = None,
         browser: PageBrowser | None = None,
         refuse_source: bool = False,
+        role: str = "test",
     ) -> TargetGateway:
         return TargetGateway(
             self.session,
             self.mission.id,
             IdentityTransport(self.scope, identities),
             run_id=new_identifier(),
-            role="test",
+            role=role,
             refuse_source=refuse_source,
             preset_id=preset_id,
             identities=identities,
@@ -371,7 +463,10 @@ class World:
             self.mission.id,
             IdentityTransport(self.scope, identities),
             model,
-            HuntConfig(entry_url=self.lab.base, **{"coverage_checks": 0, **config}),
+            HuntConfig(
+                entry_url=self.lab.base,
+                **{"coverage_checks": 0, "fixed_checks": False, **config},
+            ),
             verifier_model=verifier,
             identities=identities,
             browser=browser,

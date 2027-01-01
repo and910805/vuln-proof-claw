@@ -88,6 +88,11 @@ class IdentityDefinition(FrozenModel):
     role: Literal["anonymous", "user", "privileged"] = "user"
     credentials: CredentialDefinition | None = None
     owns: tuple[str, ...] = ()
+    stands_in_for: str | None = Field(default=None, min_length=1, max_length=64)
+    """Name of an account with the same rights, which only the verifier may replace by this one.
+
+    A claim about a limit cannot be tested again with the account that used it up.
+    """
 
     @model_validator(mode="after")
     def require_credentials_unless_anonymous(self) -> IdentityDefinition:
@@ -205,6 +210,12 @@ class IdentityBundle(FrozenModel):
             raise ValueError("identity names must be unique")
         if not names:
             raise ValueError("at least one identity is required")
+        ordinary = {item.name for item in self.identities if item.stands_in_for is None}
+        for identity in self.identities:
+            if identity.stands_in_for is None:
+                continue
+            if identity.credentials is None or identity.stands_in_for not in ordinary:
+                raise ValueError(f"'{identity.name}' must stand in for another ordinary account")
         if any(identity.credentials for identity in self.identities) and self.login is None:
             raise ValueError("identities with credentials require a login flow")
         return self

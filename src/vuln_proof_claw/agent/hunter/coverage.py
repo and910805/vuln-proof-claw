@@ -9,7 +9,7 @@ address matters is still the model's decision, but it has to make one.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final
 from urllib.parse import unquote, urlsplit
@@ -100,20 +100,26 @@ def coverage_of(
     *,
     has_accounts: bool,
     dismissed: str = "",
+    found: Iterable[tuple[str, str]] = (),
 ) -> Coverage:
     """Return the gaps, leaving out what was refused and what ``dismissed`` mentions.
 
     ``attempted`` holds the method and path of every request the model asked for, sent or
-    not. A refused one has been decided about, by the gateway.
+    not. A refused one has been decided about, by the gateway. ``found`` holds addresses that
+    exist although no response mentions them.
     """
     tried = {shape_of(path) for _method, path in attempted}
     written = {shape_of(path) for method, path in attempted if method in BODY_METHODS}
     seen: dict[str, set[str]] = {}
     for capture in captures:
+        own = shape_of(urlsplit(capture.target).path)
         for method, raw in _shown(capture):
             path = _usable(raw)
-            if path is not None:
+            # An error page often repeats the address it was asked for. That is no mention.
+            if path is not None and not (path == own and capture.status_code not in _SUCCESS):
                 seen.setdefault(path, set()).add(method)
+    for method, raw in found:
+        seen.setdefault(shape_of(raw), set()).add(method)
 
     def open_question(shape: str) -> bool:
         return shape == "/" or shape.replace("{}", "") not in re.sub(
@@ -150,11 +156,16 @@ def coverage_of(
 #: any one target.
 _REVIEW: Final = (
     "what a deployment leaves behind: environment files, version control folders, backups, "
-    "source maps, debug and health endpoints, and secrets inside pages and scripts you have",
+    "source maps, debug and health endpoints, and secrets inside pages and scripts you have; "
+    "that one is published can be reported without reading it",
+    "addresses that no page mentions, next to the ones you know and named in the same way",
     "how the server answers a foreign Origin, and whether it allows credentials for it",
     "how accounts begin and end: sign-up, invitations, reset flows, token signatures, and "
     "whether a session still works after logout or a change of role",
+    "whether login, sign-up and reset answer differently for an account that exists",
     "extra fields that a write accepts but the page never sends, such as a role or an owner",
+    "whether someone who may grant a role or approve something can grant more than they have, "
+    "or use what is still waiting for approval",
     "values the page would not allow: negative, zero, very large, out of order, or repeated",
     "limits that several requests at the same moment could pass",
     "input that reaches a query, a template, a command, a file path, another server, a "
@@ -163,11 +174,14 @@ _REVIEW: Final = (
 )
 
 
-def reminder(coverage: Coverage, *, first: bool) -> str:
+def reminder(coverage: Coverage, *, first: bool, seen: Sequence[str] = ()) -> str:
     """Return what the model is told instead of ``done``."""
-    lines = ["not finished yet. This list was made by code from the responses you received."]
+    lines = [
+        "not finished yet. This list was made by code from the responses you received.",
+        *seen,
+    ]
     groups = (
-        ("Shown by the target, never requested ({} is an identifier):", coverage.never_requested),
+        ("Known to exist, never examined ({} is an identifier):", coverage.never_requested),
         ("Used for writing by the page, but you only read it:", coverage.never_written),
         ("Answered an account, never requested without a login:", coverage.never_without_login),
     )
@@ -181,7 +195,8 @@ def reminder(coverage: Coverage, *, first: bool) -> str:
         ]
     lines.append(
         "Examine what could matter, then call finish again. Put what you leave out in "
-        "'untested' by its path, with the reason."
+        "'untested' by its path, with the reason. Do the same for an observation you do not "
+        "report; if it has no path, name the check."
     )
     return "\n".join(lines)
 

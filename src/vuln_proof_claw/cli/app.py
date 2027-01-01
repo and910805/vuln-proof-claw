@@ -753,7 +753,8 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
             "--preset",
             help="Approval preset used for exploit-shaped requests. Without one, they are "
             "refused and only ordinary requests are sent. POST needs one that lists "
-            "api_post_request, and PATCH one that lists api_patch_request.",
+            "api_post_request, and PATCH one that lists api_patch_request. file_upload, "
+            "account_signup and password_test allow uploads, new accounts and failed logins.",
         ),
     ] = None,
     identities: Annotated[
@@ -799,6 +800,30 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
             help="Refuse requests that read the application's own files through a weakness.",
         ),
     ] = False,
+    fixed_checks: Annotated[
+        bool,
+        typer.Option(
+            "--fixed-checks/--no-fixed-checks",
+            help="Let code look for exposed files, foreign origins, open redirects and forged "
+            "tokens at every endpoint. Sends up to about 150 more requests.",
+        ),
+    ] = True,
+    recovery_wait: Annotated[
+        float,
+        typer.Option(
+            "--recovery-wait",
+            min=0,
+            help="Seconds to wait for a target that stops working before the hunt ends.",
+        ),
+    ] = 120.0,
+    address_guesses: Annotated[
+        int,
+        typer.Option(
+            "--address-guesses",
+            min=0,
+            help="Addresses the model may have tried that the target never mentioned; 0 for none.",
+        ),
+    ] = 1_500,
     insecure_tls: Annotated[
         bool,
         typer.Option("--insecure-tls", help="Do not verify the target's TLS certificate."),
@@ -842,6 +867,9 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
                     max_cost_usd=max_cost_usd,
                     max_turns=max_turns,
                     no_source=no_source,
+                    fixed_checks=fixed_checks,
+                    recovery_wait_seconds=recovery_wait,
+                    address_guesses=address_guesses,
                 ),
                 verifier_model=(
                     AnthropicModel(verifier_model, allow_fallback=fallback)
@@ -894,6 +922,13 @@ def _print_hunt(report: HuntReport, *, json_output: bool) -> None:
         _emit(document, json_output=True)
         return
     typer.echo(f"result: {report.conclusion}")
+    for observation in report.observations:
+        typer.echo(f"[seen by code, not verified] {observation}")
+    for outage in report.outages:
+        after = "it recovered" if outage.recovered else "it did not recover"
+        typer.echo(f"[the target stopped working; {after}] {', '.join(outage.failing)}")
+        for item in outage.writes_before:
+            typer.echo(f"    sent shortly before: {item.method} {item.url} ({item.evidence_id})")
     for claim in report.claims:
         verdict = claim.verdict.value if claim.verdict else "untested"
         typer.echo(f"[{verdict}] [{claim.finding.severity.value}] {claim.finding.title}")

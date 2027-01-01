@@ -7,16 +7,19 @@ state a conclusion, and that conclusion is checked before it is accepted.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Final
 
 from vuln_proof_claw.agent.hunter.gateway import (
     Capture,
     GatewayRefusedError,
     TargetGateway,
+    Upload,
 )
 from vuln_proof_claw.agent.hunter.llm import ToolCall, ToolSpec
 from vuln_proof_claw.agent.hunter.loop import ToolReply
 from vuln_proof_claw.domain.enums import FindingSeverity
+from vuln_proof_claw.execution.http_capture import MULTIPART_TYPE
 
 _PREVIEW_CHARACTERS: Final = 6_000
 _SHORTEST_PREVIEW: Final = 1_000
@@ -38,11 +41,22 @@ _REFUSAL_HELP: Final = {
     "destructive_parameter_refused": "A parameter contains a destructive verb and is never sent.",
     "preset_action_type_mismatch": "The approval does not cover this kind of request. POST "
     "and PATCH each need their own approval. Record a lead.",
-    "login_path_refused": "Logins are done for you. Set 'identity' instead.",
-    "credential_change_refused": "Requests that carry or change credentials are never sent. "
-    "Record a lead.",
+    "login_path_refused": "Logins are done for you. Set 'identity' instead, or use try_login "
+    "to compare how failed logins are answered.",
+    "credential_change_refused": "Requests that carry or change credentials are never sent. The "
+    "one exception is the password of a new account at a sign-up address, sent without an "
+    "identity and written as {{new-password}}. Otherwise record a lead.",
+    "runnable_upload_refused": "A file the server might run is never uploaded, whatever its "
+    "last extension is. Use harmless text, or an SVG or HTML file with your own marker.",
+    "login_test_limit_reached": "No more wrong passwords may be tried. That is a limit of this "
+    "tool and says nothing about the target.",
+    "login_test_not_supported": "This login form needs a one-time token, which try_login cannot "
+    "supply. Record a lead.",
+    "no_login_configured": "No login is configured for this target.",
     "built_in_overwrite_refused": "Replacing a built-in function for every object would stop "
     "the application. Use a property name of your own.",
+    "shared_object_value_refused": "Giving every object a property that is itself an object or "
+    "a list stops many applications. Use one plain text value.",
     "method_override_refused": "A request may not ask to be treated as another method.",
     "credential_guess_refused": "Only a bearer token may be sent as Authorization. Logins are "
     "never guessed.",
@@ -50,6 +64,8 @@ _REFUSAL_HELP: Final = {
     "or Authorization header.",
     "source_code_refused": "This run may not read the application's own files through a "
     "weakness. Prove a file read with a system file such as /etc/passwd instead.",
+    "outside_host_refused": "The request names a host outside the scope, and the target or its "
+    "users might contact it. Use a name that ends in .example, or the target's own address.",
     "burst_size_not_allowed": "Send between 2 and 10 requests together.",
     "burst_exceeds_rate": "That many at once would pass the allowed request rate. Send fewer.",
     "burst_exceeds_budget": "The remaining request budget does not cover that many.",
@@ -66,6 +82,7 @@ _CONTENT_TYPES: Final = {
     "none": "",
     "json": "application/json",
     "form": "application/x-www-form-urlencoded",
+    "upload": MULTIPART_TYPE,
 }
 
 
@@ -107,12 +124,52 @@ HTTP_REQUEST: Final = ToolSpec(
         identity=_text("Name of a supplied account, or an empty string for no login."),
         body_type={
             "type": "string",
-            "enum": ["none", "json", "form"],
-            "description": "Format of the body. 'none' for GET and HEAD.",
+            "enum": ["none", "json", "form", "upload"],
+            "description": "Format of the body. 'none' for GET and HEAD. 'upload' sends a file.",
         },
-        body=_text("The body of a POST or PATCH, or an empty string."),
+        body=_text(
+            "The body of a POST or PATCH, or an empty string. For 'upload', JSON with exactly "
+            "'field', 'filename', 'type', 'content' and 'fields', where 'fields' is an object "
+            "with any other form fields."
+        ),
         headers=_HEADER_LINES,
     ),
+)
+GUESS_ADDRESSES: Final = ToolSpec(
+    "guess_addresses",
+    "Find addresses that no page mentions. Give every name that an application of this kind, "
+    "written in this style, is likely to use; code asks for each one without a login and "
+    "returns only those that exist. Costs one turn however long the list is, so write choices "
+    "as /api/{orders,users}/{import,export,search} and cross every noun with every action "
+    "instead of listing whole addresses. Some servers "
+    "answer 404 when only the method is wrong, so give likely actions to POST as well, which "
+    "sends an empty JSON object and needs its approval. What is found still has to be examined.",
+    _object(
+        method={"type": "string", "enum": ["GET", "POST"]},
+        paths={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Absolute paths without a query, each with any number of {a,b} "
+            "choices, standing for up to 2500 addresses together. Follow the naming that the "
+            "target already shows. Most addresses have a noun and then an action or a property.",
+        },
+    ),
+)
+TRY_LOGIN: Final = ToolSpec(
+    "try_login",
+    "Log in once with a wrong password, to compare how the target answers for an account that "
+    "exists and for one that does not. Needs its own approval. At most two attempts for an "
+    "account, far too few to say anything about rate limits. The password is not shown.",
+    _object(
+        account=_text("Name of a supplied account, or an empty string for an invented address."),
+    ),
+)
+LOG_IN_AGAIN: Final = ToolSpec(
+    "log_in_again",
+    "Give a supplied account a new session. Use it after a change to the account, to tell what "
+    "its old session could still do from what a new one can do. Test the old session first: it "
+    "is gone afterwards.",
+    _object(identity=_text("Name of a supplied account.")),
 )
 SEND_TOGETHER: Final = ToolSpec(
     "send_together",
@@ -232,12 +289,21 @@ SUBMIT_VERDICT: Final = ToolSpec(
 HUNTER_TOOLS: Final = (
     HTTP_REQUEST,
     SEND_TOGETHER,
+    TRY_LOGIN,
+    LOG_IN_AGAIN,
     READ_EVIDENCE,
     RECORD_LEAD,
     REPORT_FINDING,
     FINISH,
 )
-VERIFIER_TOOLS: Final = (HTTP_REQUEST, SEND_TOGETHER, READ_EVIDENCE, SUBMIT_VERDICT)
+VERIFIER_TOOLS: Final = (
+    HTTP_REQUEST,
+    SEND_TOGETHER,
+    TRY_LOGIN,
+    LOG_IN_AGAIN,
+    READ_EVIDENCE,
+    SUBMIT_VERDICT,
+)
 
 
 def arguments_of(call: ToolCall, spec: ToolSpec) -> dict[str, Any]:
@@ -263,18 +329,58 @@ def arguments_of(call: ToolCall, spec: ToolSpec) -> dict[str, Any]:
 
 
 def http_request(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+    upload = arguments["body_type"] == "upload"
     try:
         capture = gateway.send(
             arguments["method"],
             arguments["url"],
             identity=arguments["identity"],
             content_type=_CONTENT_TYPES[arguments["body_type"]],
-            body=arguments["body"],
+            body=_upload(arguments["body"]).rendered() if upload else arguments["body"],
             headers=_headers(arguments["headers"]),
         )
     except GatewayRefusedError as error:
         return _refused(error)
     return ToolReply(_render(capture))
+
+
+def _upload(text: str) -> Upload:
+    try:
+        given = json.loads(text)
+    except ValueError:
+        given = None
+    names = ("field", "filename", "type", "content")
+    if (
+        not isinstance(given, dict)
+        or set(given) != {*names, "fields"}
+        or not all(isinstance(given[name], str) for name in names)
+        or not isinstance(given["fields"], dict)
+        or not all(isinstance(value, str) for value in given["fields"].values())
+    ):
+        raise ToolInputError("an upload needs the text fields field, filename, type, content, "
+                             "and an object of texts called fields")
+    return Upload(
+        field=given["field"],
+        filename=given["filename"],
+        media_type=given["type"],
+        content=given["content"],
+        fields=tuple(given["fields"].items()),
+    )
+
+
+def try_login(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+    try:
+        return ToolReply(_render(gateway.try_login(arguments["account"])))
+    except GatewayRefusedError as error:
+        return _refused(error)
+
+
+def log_in_again(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+    try:
+        gateway.log_in(arguments["identity"])
+    except GatewayRefusedError as error:
+        return _refused(error)
+    return ToolReply(f"{arguments['identity']} has a new session")
 
 
 def send_together(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
@@ -374,19 +480,24 @@ def _render(capture: Capture, limit: int = _PREVIEW_CHARACTERS) -> str:
 
 __all__ = [
     "FINISH",
+    "GUESS_ADDRESSES",
     "HTTP_REQUEST",
     "HUNTER_TOOLS",
+    "LOG_IN_AGAIN",
     "OPEN_PAGE",
     "READ_EVIDENCE",
     "RECORD_LEAD",
     "REPORT_FINDING",
     "SEND_TOGETHER",
     "SUBMIT_VERDICT",
+    "TRY_LOGIN",
     "VERIFIER_TOOLS",
     "ToolInputError",
     "arguments_of",
     "http_request",
+    "log_in_again",
     "open_page",
     "read_evidence",
     "send_together",
+    "try_login",
 ]

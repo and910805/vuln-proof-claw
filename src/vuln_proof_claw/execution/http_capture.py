@@ -41,7 +41,12 @@ HttpMethod = Literal["GET", "HEAD", "POST", "PATCH"]
 #: Methods that carry a body and may change something.
 BODY_METHODS: Final = frozenset({"POST", "PATCH"})
 _ALLOWED_METHODS = frozenset({"GET", "HEAD"}) | BODY_METHODS
-BODY_CONTENT_TYPES = frozenset({"application/json", "application/x-www-form-urlencoded"})
+#: A file is sent with this boundary and no other, so that the body can be read back.
+MULTIPART_BOUNDARY: Final = "vuln-proof-claw-7d1f0c2e"
+MULTIPART_TYPE: Final = f"multipart/form-data; boundary={MULTIPART_BOUNDARY}"
+BODY_CONTENT_TYPES = frozenset(
+    {"application/json", "application/x-www-form-urlencoded", MULTIPART_TYPE}
+)
 MAX_REQUEST_BODY_BYTES = 16 * 1024
 _IDENTITY_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
 _ALLOWED_REQUEST_HEADERS = frozenset({"accept", "user-agent"})

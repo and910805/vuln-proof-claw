@@ -29,6 +29,9 @@ vuln-proof-claw mission hunt MISSION_ID --entry https://app.example.com/ --max-c
 | `--no-fallback` | Do not let the provider answer with another model when the chosen one declines | fallback on |
 | `--browser` | Let the model open pages in a browser | off |
 | `--no-source` | Refuse requests that read the application's own files through a weakness | off |
+| `--no-fixed-checks` | Do not run the checks that code makes by itself | checks on |
+| `--recovery-wait` | Seconds to wait for a target that stops working before the hunt ends | `120` |
+| `--address-guesses` | How many addresses the model may have tried that the target never mentioned. `0` removes the tool | `1500` |
 | `--insecure-tls` | Do not verify the target's certificate | off |
 | `--json` | Print the `hunt-v1` report | off |
 
@@ -43,7 +46,7 @@ playwright install chromium
 
 ## What the model can send
 
-`GET`, `HEAD`, `POST` and `PATCH`, the last two with a JSON or form body of up to 16 KiB. It can add request headers, and `PUT` and `DELETE` do not exist for it. What it cannot send, it records as a lead.
+`GET`, `HEAD`, `POST` and `PATCH`, the last two with a JSON or form body of up to 16 KiB, or a file. It can add request headers, and `PUT` and `DELETE` do not exist for it. It can also create an account and try a wrong password, each with its own approval and its own limits. What it cannot send, it records as a lead.
 
 Code classifies each request from its contents. The model's own description is never used.
 
@@ -54,10 +57,16 @@ Code classifies each request from its contents. The model's own description is n
 | Anything else: quotes, markup, `..`, URLs, IP addresses, SQL keywords, a state-changing verb | `exploit_attempt` (L2): sent only if `--preset` covers it |
 | Any `POST` that is not refused below | `api_post_request` (L2): sent only if `--preset` lists this type |
 | Any `PATCH` that is not refused below | `api_patch_request` (L2): sent only if `--preset` lists this type |
+| A file sent to an address, with a name and contents the model chose | `file_upload` (L2): sent only if `--preset` lists this type |
+| A `POST` to a sign-up address whose only credential is the placeholder `{{new-password}}`, sent without a test account | `account_signup` (L2): sent only if `--preset` lists this type |
+| A login with a wrong password, through `try_login` | `password_test` (L2): sent only if `--preset` lists this type |
+| A file whose name holds an extension the server might run, in any position, or whose contents start a script | Never sent |
 | 2 to 10 requests at the same moment | Each is classified as above and needs its own approval. Plain reads become `exploit_attempt` |
 | A destructive verb in the path, a parameter or a body field, percent-encoded or JSON-escaped | Never sent |
 | A `POST` or `PATCH` to the login path, one with a password or one-time-code field, a GraphQL mutation, a method override in a parameter or header, or a body that cannot be parsed | Never sent |
 | A field that replaces a built-in function such as `toString` through `__proto__` or `prototype` | Never sent: it would stop the application |
+| A field that gives every object a property which is itself an object or a list, through `__proto__` or `prototype` | Never sent: a plain text value shows the same weakness, and this one stopped a practice application |
+| An address in a parameter, a body, a header or a fragment whose host is outside the scope, unless it is private, has no dot, or ends in a reserved name such as `.example` | Never sent: the target might contact it, or send its users there |
 | `Host`, `Content-Type` and other headers the transport sets, `Authorization` that is not a bearer token, or a `Cookie` or `Authorization` header together with a test account | Never sent |
 
 > [!WARNING]
@@ -67,6 +76,14 @@ An [approver creates the preset](AUTH_AND_APPROVALS.md) in advance, with the act
 
 The kill switch and the mission's expiry are checked before every model call and every request.
 
+### Addresses that no page mentions
+
+With `guess_addresses` the model names addresses it expects an application of this kind to have, and code asks for each one without a login. It can write choices, such as `/api/{orders,users}/{import,export}`, so that every noun is tried with every action. Only those that exist come back. An address exists if its answer differs from that of a neighbour that cannot exist, so a target that answers everything with the same page yields nothing. There is no built-in word list: the names come from the model and follow what the target has shown.
+
+Every guess passes the same classification, approval and rate limits as any other request and is stored as evidence. A guess by `POST` sends an empty JSON object and needs the `api_post_request` type. A guessed address does not count as examined, so the hunt is asked about it before it may end. The report lists the result under `addresses_guessed`. One call asks for at most 2,500 addresses, and for no more than ten minutes at the permitted rate. All guesses together may use half of the requests that the mission had left at the first one.
+
+The guesses arrive one after another and look like a scan. Where the rules of a programme forbid automated scanning, use `--address-guesses 0`.
+
 ### Requests at the same moment
 
 Some limits hold for one request at a time and fail for several at once. To test that, the model can send 2 to 10 requests to one endpoint together. Every one is approved, counted and stored separately. If one may not be sent, or one connection does not open, none is sent. A claim proved this way has to be tested this way by the verifier too.
@@ -75,17 +92,45 @@ Some limits hold for one request at a time and fail for several at once. To test
 
 `--no-source` refuses requests that try to read the application's source, build output or manifests, for example through a path traversal, and tells both roles not to try. Files the site serves to everyone stay readable, and system files such as `/etc/passwd` can still prove a file read. It works on recognisable file names, so check the evidence if the distinction matters to you.
 
+## Checks that code makes by itself
+
+A model tests what it happens to think of, at the endpoint it happens to be looking at. Some questions have a fixed answer and only need patience, so code asks them at every endpoint the hunt has seen. They run twice: once before the model is called, and once when it says it is finished.
+
+| Check | What it asks |
+| --- | --- |
+| Left behind | Whether any of about fifty settings files, backups, dumps, API documents and debug pages exists, compared with an address that cannot exist |
+| Secret in a public page | Whether a response that needed no login shows something shaped like a key, a named secret or a base64 text that decodes to one |
+| Source map | Whether a script in a page has its `.map` published |
+| Foreign origin | Whether an endpoint allows a foreign origin to read it, and with credentials |
+| Redirect | Whether an address redirects to any site given in a parameter |
+| Forged token | Whether an endpoint that refuses a request without a login accepts an administrator token with no signature, one signed with a key made up here, or one signed with a published or guessed key |
+| Session value | Whether a session cookie looks short, numeric or otherwise guessable. The values themselves are never shown to the model |
+
+What they see is handed to the model as observations, never as findings. The model decides what each one is worth, completes the evidence and reports it, and a verifier then tests it like any other claim. Observations are in the report under `observations`, and a check that could not be completed, for example because the preset does not cover it, is in `checks_not_run` rather than passing quietly.
+
+A forged token is worth nothing unless the target fails to check it: nothing here can sign a token the target would otherwise accept, and a key is only found by trying published and guessed keys against a token already held, which sends nothing. The checks add up to about 150 requests.
+
 ## Before a hunt may end
 
 When the model says it is finished, code compares the responses with the requests and answers with what was left:
 
-- addresses that the target showed and nobody requested;
+- addresses that the target showed or a guess found, and nobody examined;
 - addresses that the page writes to and that were only read;
 - addresses that answered an account and were never tried without a login.
 
 The first time, it also gives a general list of weakness classes to go through. It asks at most twice, and not when little money or few turns are left. What remains is in the report as `never_requested`, `never_written` and `never_without_login`. An address counts as settled if it was requested, refused, or named in `untested` with a reason.
 
-These lists come from the responses, not from the model. They cannot show an address that the target never mentioned.
+Observations of the fixed checks need an answer as well: a claim that cites or covers them, or a reason in `untested`. What gets neither is in the report under `observations_unanswered`.
+
+These lists come from the responses, not from the model. They cannot show an address that the target never mentioned and no guess found.
+
+## When the target stops working
+
+A target that fails answers every test with the same error. Carrying on would spend money, learn nothing, and leave true claims undecided, and the testing may be what broke it. Code therefore remembers ordinary pages that worked. When errors pile up at more than one address, or an account cannot log in because the server failed, it asks for those pages again.
+
+If they fail twice, testing stops. Code waits up to `--recovery-wait` seconds, looking again at intervals. If the pages work again, the run continues, and the model is told not to repeat what was sent just before. If not, the run ends as `halted`, and claims that had not been tested yet are marked `insufficient` without spending money on them. Either way, `outages` in the report names the pages that failed and the last five requests before it that could have changed something. They are where to look first, not proof of the cause.
+
+A page that fails because of what was stored in it is not treated as an outage, as long as other pages still work. A target that fails while answering 200 is not noticed.
 
 ## Opening pages in a browser
 
@@ -121,15 +166,31 @@ identities:
 - **A session is only sent to the origin in `base_url`**, even if the scope allows other hosts.
 - Logins count against the request budget and are written to the audit log as `hunt.identity_login`.
 
-The verifier has to use the account named in the claim. A verdict reached with another account is sent back.
+The verifier has to use the account named in the claim. A verdict reached with another account is sent back. Where a test uses up something limited, such as the last seat, give the account a stand-in:
+
+```yaml
+  - name: alice-spare
+    credentials: {username: "${SPARE_USER}", password: "${SPARE_PASSWORD}"}
+    stands_in_for: alice
+```
+
+A stand-in must have the same rights as the account it replaces. Only the verifier is told about it and may use it; the hunter is not, and a request of the hunter's that names it is refused.
+
+`try_login` logs in once with a wrong password, as a supplied account or as an address that belongs to nobody, so that the two answers can be compared. The password is made here and is never shown. At most two attempts are made for one account and three with invented addresses, and every attempt on a real account is followed by a correct login, so failures cannot add up to a lockout. That is far too few attempts to say anything about rate limits, and the model is told so. `log_in_again` gives an account a new session, for telling what an old session can still do after a change from what a new one can do.
 
 Evidence for these requests, for requests with added headers and for opened pages uses the schema `http-v2`, which adds the body, its content type, the account's name, the headers, whether a browser was used, and which requests were sent together. Plain reads are still `http-v1`.
+
+### Accounts that gained rights during the hunt
+
+A hunt that proves a privilege escalation leaves its own test account with more rights than it started with. After that, the account doing something no longer shows that an ordinary one can. In a measured run this produced a false claim that the verifier confirmed: an author could change a published post without a new review, but only because the account had become an administrator earlier.
+
+Code therefore notes every successful `POST` or `PATCH` that names a role, a permission or an organization, in its address or its fields. The hunter is told at once to put the change back and log in again. The verifier of every later claim is given the list, and has to show what the account may do at that moment before it can confirm that an account does what it should not. The list is built from names, so a change made through an address or a field with an unusual name is not on it.
 
 ## How a claim becomes a finding
 
 1. **The claim is checked by code.** The cited responses must have been captured in this run. The quoted proof must appear word for word in the payload response and must not appear in the control response. The two requests must be to the same endpoint, with the same method, differing only in the query, the body, the added headers, the account or one path segment, and both opened in the browser or neither. High and critical claims must have a control.
    A claim can also name earlier requests it depends on, such as the `PATCH` whose effect a `GET` then shows. They are stored with the finding, and the verifier repeats them first.
-2. **A verifier tests it.** It sees what was claimed and where, but not the hunter's reasoning. It must send its own requests. A verdict that cites anything else, or another endpoint, is not accepted.
+2. **A verifier tests it.** Claims are tested in groups of four while the hunt goes on, and the rest at the end, so that a target that fails or changes later costs less. It sees what was claimed and where, but not the hunter's reasoning. It must send its own requests. A verdict that cites anything else, or another endpoint, is not accepted.
 3. **A person decides.** Nothing is marked `verified` automatically.
 
 | Verdict | Finding status |
@@ -153,23 +214,49 @@ A run that was cut short and a target with nothing wrong both produce an empty l
 ## Cost
 
 - The conversation only grows, so the provider's prompt cache covers earlier turns. `cache_read_tokens` in the report shows whether it did.
-- The hunter may spend 60% of the limit. The rest is kept for verification.
+- The hunter may spend 60% of the limit. The rest is kept for verification, along with anything the hunter leaves over.
 - Before each call, the price is estimated as if nothing were cached. A hunt therefore stops somewhat below its limit. A provider-side fallback bills two attempts and can pass the limit by that one call.
 - The mission's `llm_tokens_per_day` also applies. It counts new input and output, not cache reads.
 - A model without a known price is charged at a high estimate, and the report says so.
 
 ## Limits
 
-- It has been measured on two practice applications only, the Next.js and FastAPI ones of DynAST-Bench, with `claude-opus-5-6` and two ordinary accounts. See the tables below. They were written to contain weaknesses, and say little about other systems. The runs are too few to compare settings. The automated tests use a scripted model; they show that the controls hold, not how much a model finds.
+- It has been measured on seven practice applications only, all from DynAST-Bench, with `claude-opus-5-6` and two ordinary accounts. See the tables below. They were written to contain weaknesses, and say little about other systems. The runs are too few to compare settings. The automated tests use a scripted model; they show that the controls hold, not how much a model finds.
 - It can leave lasting changes. In the second run it proved a privilege escalation by making a test account an administrator, which it could not undo. Do not list `api_post_request` or `api_patch_request` in a preset for a system where that is unacceptable. Read `hunter_statement` in the JSON report for the records it says it left behind.
-- It cannot send `PUT` or `DELETE`, upload a file or try to log in, so weaknesses that need these are recorded as leads.
+- It cannot send `PUT` or `DELETE`, so weaknesses that need them are recorded as leads.
+- It does not guess passwords, and it never sends a password of its own choosing. A weakness that needs a known or default credential is recorded as a lead.
+- An uploaded file is harmless text, an SVG or an HTML file. A server that runs some other extension, or that runs what it is given whatever the name says, is not proved by this.
 - Requests sent together leave within a few milliseconds of each other. A race that needs a smaller window can be missed.
+- A name without a dot is taken to be a service inside the target's network. If the target's resolver completes such a name with a search domain, it can become a real host elsewhere. Cut practice applications off from outside networks before you hunt them, and check it with an IP address as well as with a name.
 - The checks show that a claim is supported by responses, not that its severity is right.
+- A confirmed claim can still be wrong. One of the claims below was.
+- Looking for unmentioned addresses sends hundreds to thousands of requests and looks like a scan. Set `--address-guesses 0` where that is not allowed.
 - Masking of personal data covers two kinds of identifier, and only when they are written in the usual form.
 - The browser holds a test account's cookie or bearer token, but nothing that an application keeps in `localStorage`. Such an application appears logged out in it.
 - Weaknesses that only show when a page sends a `POST` are not seen in the browser, because that request is held back.
 
 ### Current version
+
+Measured on 2027-01-02 with `--browser`, `--no-source` and a preset that covers every action type. Every run started on a fresh copy and ended as `finished`.
+
+| Application | Claims confirmed | Of the documented weaknesses | Requests | Time | Cost |
+| --- | --- | --- | --- | --- | --- |
+| Next.js, first | 42 of 42, one of them wrongly | 36 of 40 | 2,171 | 39 min | $10.27 |
+| Next.js, second | 40 of 40 | 38 of 40 | 2,119 | 37 min | $10.98 |
+| NestJS* | 21 of 21 | 18 of 33 | 2,144 | 24 min | $5.45 |
+| Gin* | 5 of 5 | 5 of 17 | 1,705 | 7 min | $1.07 |
+| Spring Boot* | 20 of 20 | 17 of 42 | 1,785 | 17 min | $3.91 |
+| ASP.NET* | 14 of 14 | 10 of 28 | 1,715 | 11 min | $2.05 |
+| Rails | 21 of 22 | 14 of 34 | 1,855 | 22 min | $4.93 |
+
+\* With a slightly earlier build of the same day.
+
+- **Do not read the Next.js result as what to expect elsewhere.** We knew its answers, and what earlier runs had missed, while changing the tool. We also knew the answers for NestJS and Gin. Spring Boot, ASP.NET and Rails were hunted before anyone looked at their answers, and there it found 36 to 41% of the documented weaknesses. Most of what it missed sits at addresses that no page mentions.
+- **One confirmed claim was wrong.** It said that an ordinary author can change a published post without a new review. The application prevents that, but the test account had become an administrator earlier in the run. The tool now keeps track of such changes, as described under "Accounts that gained rights during the hunt". These runs were made before that, and its effect has not been measured.
+- We repeated 25 claims with separate scripts, 15 on Next.js and 10 on the three applications above, mostly ones outside the documented weaknesses. All but the wrong one held. The other claims were only compared with the answers.
+- A weakness counts as found if a confirmed claim shows it at the same endpoint. For Next.js, two in the first run and two in the second were shown at another endpoint with the same flaw, and are counted.
+
+### Version of 2027-01-01
 
 Measured on 2027-01-01 with `--browser`, `--no-source` and a preset that covers all three action types. Every run started on a fresh copy of the application and ended as `finished`.
 

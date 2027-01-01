@@ -40,6 +40,41 @@ Notable changes are documented here. The format follows Keep a Changelog concept
   claim can name the requests it depends on. Before a hunt may end, code lists what the target
   showed and the model never requested, and the report keeps what is left. `--no-source`
   refuses requests that read the application's own files.
+- `mission hunt` now runs fixed checks written as code at every endpoint a hunt has seen,
+  before the model is called and again when it says it is finished: files a deployment left
+  behind, secrets in public pages, published source maps, foreign origins, open redirects,
+  forged administrator tokens, and guessable session values. What they see is handed to the
+  model as observations to judge and complete, never as findings, and appears in the report
+  under `observations`; a check that could not be run is named in `checks_not_run`. Turn them
+  off with `--no-fixed-checks`.
+- `mission hunt` can upload a harmless file (`file_upload`), create an account whose password
+  it never sees (`account_signup`), and compare a failed login for a supplied account with one
+  for an address that belongs to nobody (`password_test`, the `try_login` tool). Each needs its
+  own approval type. A file whose name holds an extension the server might run, in any
+  position, or whose contents start a script, is never uploaded; no password the model chose is
+  ever sent; and failed logins are capped and each followed by a correct login, so they cannot
+  lock an account. `log_in_again` takes a fresh session, for comparing what an old session can
+  still do after an account changes.
+- An identity may name `stands_in_for`, an account with the same rights kept back for the
+  verifier, so that a claim about something limited can be tested again. Only the verifier is
+  told about it and may use it.
+- `mission hunt` notices when the target itself stops working. It stops testing, waits up to
+  `--recovery-wait` seconds, and otherwise ends the run without spending money on claims that
+  could not be decided. `outages` in the report names the last writes sent before it. Claims are
+  now tested in groups while the hunt goes on instead of all at the end, and every observation of
+  the fixed checks needs an answer or is listed under `observations_unanswered`.
+- `mission hunt` can look for addresses that no page mentions. The model names what it expects,
+  code asks for each one, and only those that exist come back. `--address-guesses` limits the
+  number, and `0` turns it off.
+- `mission hunt` refuses an address inside a request whose host is outside the scope. Before, a
+  request to the target could make the target itself contact a host that nobody had authorised.
+- `mission hunt` refuses a request that gives every object a property which is itself an object or
+  a list. One such request made every database query of a practice application fail until it was
+  restarted.
+- `mission hunt` keeps track of requests that may have given a test account more rights, tells the
+  hunter to undo them, and has the verifier of a later claim show what the account may do before it
+  can confirm that the account does what it should not. Before, a claim was confirmed that held only
+  because the account had become an administrator earlier in the run.
 
 ### Security
 

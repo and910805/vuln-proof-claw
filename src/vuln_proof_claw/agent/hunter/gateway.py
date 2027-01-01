@@ -24,9 +24,16 @@ from sqlalchemy.orm import Session
 
 from vuln_proof_claw.agent.budget import BudgetGate
 from vuln_proof_claw.agent.endpoints import EndpointRisk, classify_endpoint
-from vuln_proof_claw.agent.hunter.identities import HuntIdentities, IdentityLoginError
+from vuln_proof_claw.agent.hunter.identities import (
+    NEW_PASSWORD,
+    HuntIdentities,
+    IdentityLoginError,
+    login_attempt_body,
+)
+from vuln_proof_claw.agent.hunter.outside import names_outside_host
 from vuln_proof_claw.agent.hunter.pages import PageBrowser, PageTransport
 from vuln_proof_claw.agent.hunter.redaction import redact
+from vuln_proof_claw.agent.hunter.rights import RIGHTS_NOTE, rights_change
 from vuln_proof_claw.audit import record_audit_event
 from vuln_proof_claw.domain.action_state import transition_action
 from vuln_proof_claw.domain.autonomous import Mission
@@ -42,6 +49,8 @@ from vuln_proof_claw.domain.identifiers import (
 from vuln_proof_claw.domain.models import Action, Flow, Task, UsageSample
 from vuln_proof_claw.execution.http_capture import (
     BODY_METHODS,
+    MULTIPART_BOUNDARY,
+    MULTIPART_TYPE,
     HttpCaptureCoordinator,
     HttpCaptureError,
     HttpCaptureLimits,
@@ -77,7 +86,15 @@ _PROBE: Final = "active_api_probe"
 _EXPLOIT: Final = "exploit_attempt"
 #: Each method that writes has its own action type, so approving one never approves another.
 _WRITES: Final = {"POST": "api_post_request", "PATCH": "api_patch_request"}
+_UPLOAD: Final = "file_upload"
+_SIGNUP: Final = "account_signup"
+_LOGIN_TEST: Final = "password_test"
 _JSON: Final = "application/json"
+#: Wrong passwords for one account: by one role, and in the whole run. Each is followed by a
+#: correct login, so that failures never add up to a lockout.
+_WRONG_LOGINS_PER_ROLE: Final = 2
+_WRONG_LOGINS_PER_RUN: Final = 8
+_INVENTED_LOGINS_PER_ROLE: Final = 3
 
 _MAXIMUM_DECODING_ROUNDS: Final = 4
 _MAXIMUM_PLAIN_VALUE_LENGTH: Final = 200
@@ -115,6 +132,21 @@ _METHOD_OVERRIDE: Final = re.compile(r"_?(?:http[-_]?)?method|x-http-method(?:-o
 _CREDENTIAL_FIELD: Final = re.compile(
     r"pass(?:word|wd|phrase|code)|pwd|\botp\b|totp|mfa|2fa|two_?factor", re.IGNORECASE
 )
+#: Where a password belongs to an account that does not exist yet.
+_SIGNUP_PATH: Final = re.compile(r"sign[-_]?up|regist|enrol|onboard|join|invit", re.IGNORECASE)
+#: A file that a server might run, by any part of its name, and text that makes it run.
+_RUNNABLE_NAME: Final = re.compile(
+    r"\.(?:ph(?:p\d?|tml|ar|ps)|jspx?|jspf|jhtml|aspx?|as[acmhx]x?|cer|cshtml|cgi|p[ly]|rb|sh|"
+    r"bash|exe|dll|so|jar|war|ps1|bat|cmd|vbs|hta|config|htaccess|ini|ya?ml)(?:\.|$|[;:\x00 ])|"
+    r"^\.|[/\\]",
+    re.IGNORECASE,
+)
+_RUNNABLE_TEXT: Final = re.compile(r"<\?(?!xml\b)|<%|<jsp:|^#!", re.IGNORECASE)
+_PART: Final = re.compile(
+    r'Content-Disposition: form-data; name="([^"]*)"(?:; filename="([^"]*)"\r\n'
+    r"Content-Type: [^\r\n]*)?\r\n\r\n(.*)\r\n",
+    re.DOTALL,
+)
 #: Headers that say who is asking. Never combined with an account of ours.
 _CREDENTIAL_HEADERS: Final = frozenset({"authorization", "cookie"})
 _ORDINARY_HEADERS: Final = frozenset({"accept", "accept-language", "x-requested-with"})
@@ -147,6 +179,8 @@ _SOURCE_READ: Final = re.compile(
 
 
 _SHARED_OBJECT: Final = frozenset({"__proto__", "prototype"})
+#: ``__proto__`` and one name under it.
+_SHARED_AND_ITS_PROPERTY: Final = 2
 #: Replacing one of these for every object stops the whole application until a restart.
 _BUILT_IN: Final = frozenset(
     {
@@ -223,6 +257,68 @@ class _Wanted:
     body: str = ""
     headers: tuple[tuple[str, str], ...] = ()
     view: Literal["", "browser"] = ""
+    #: Written here and never by the model: a login with a wrong password.
+    login_test: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Upload:
+    """One file and the fields sent with it."""
+
+    field: str
+    filename: str
+    media_type: str
+    content: str
+    fields: tuple[tuple[str, str], ...] = ()
+
+    def rendered(self) -> str:
+        """Return the body, or refuse a value that would end a part early."""
+        values = (self.field, self.filename, self.media_type, *(k for k, _ in self.fields))
+        if any(mark in value for value in values for mark in ('"', "\r", "\n")) or any(
+            MULTIPART_BOUNDARY in text for text in (self.content, *(v for _, v in self.fields))
+        ):
+            raise GatewayRefusedError("body_not_readable")
+        parts = [
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+            for name, value in self.fields
+        ]
+        parts.append(
+            f'Content-Disposition: form-data; name="{self.field}"; filename="{self.filename}"\r\n'
+            f"Content-Type: {self.media_type}\r\n\r\n{self.content}\r\n"
+        )
+        mark = f"--{MULTIPART_BOUNDARY}"
+        return "".join(f"{mark}\r\n{part}" for part in parts) + f"{mark}--\r\n"
+
+
+def _upload_pairs(body: str) -> list[tuple[str, str]]:
+    """Return the fields of an upload, refusing a file that the target could run."""
+    pairs: list[tuple[str, str]] = []
+    opening, *parts, closing = body.split(f"--{MULTIPART_BOUNDARY}")
+    if opening or closing != "--\r\n":
+        raise GatewayRefusedError("body_not_readable")
+    for part in parts:
+        match = _PART.fullmatch(part.removeprefix("\r\n"))
+        if match is None:
+            raise GatewayRefusedError("body_not_readable")
+        name, filename, content = match[1], match[2], match[3]
+        if filename is not None:
+            if _RUNNABLE_NAME.search(_decoded(filename)) or _RUNNABLE_TEXT.search(content):
+                raise GatewayRefusedError("runnable_upload_refused")
+            pairs.append(("", filename))
+        pairs.append((name, content))
+    return pairs
+
+
+def _only_creates_an_account(
+    path: str, pairs: Iterable[tuple[str, str]], documents: list[str]
+) -> bool:
+    """Return whether every credential in a body is the password of a new account of ours."""
+    return (
+        _SIGNUP_PATH.search(path) is not None
+        and _CREDENTIAL_FIELD.search(path) is None
+        and not documents
+        and all(value == NEW_PASSWORD for name, value in pairs if _CREDENTIAL_FIELD.search(name))
+    )
 
 
 def _classified(method: str, path: str) -> EndpointRisk:
@@ -281,6 +377,8 @@ def _body_pairs(content_type: str, body: str) -> list[tuple[str, str]]:
     Repeated keys are kept because parsers disagree about which one wins. A body that
     cannot be read here is refused, since nothing can be said about what it would do.
     """
+    if content_type == MULTIPART_TYPE:
+        return _upload_pairs(body)
     if content_type != _JSON:
         return parse_qsl(body, keep_blank_values=True)
     pairs: list[tuple[str, str]] = []
@@ -305,6 +403,14 @@ def _body_pairs(content_type: str, body: str) -> list[tuple[str, str]]:
     except (ValueError, RecursionError) as error:
         raise GatewayRefusedError("body_not_readable") from error
     return pairs
+
+
+def _fields_sent(content_type: str, body: str) -> list[tuple[str, str]]:
+    """Return the fields of a body that was already sent, or none if it has no fields."""
+    try:
+        return _body_pairs(content_type, body)
+    except GatewayRefusedError:
+        return []
 
 
 def classify_request(  # noqa: PLR0913 - every part of a request decides what it does
@@ -346,6 +452,10 @@ def classify_request(  # noqa: PLR0913 - every part of a request decides what it
         raise GatewayRefusedError("method_override_refused")
     if _replaces_a_built_in(name for name, _value in pairs):
         raise GatewayRefusedError("built_in_overwrite_refused")
+    if any(_reaches_inside_a_shared_object(name) for name, _value in pairs) or (
+        method in BODY_METHODS and content_type == _JSON and _shares_an_object(body)
+    ):
+        raise GatewayRefusedError("shared_object_value_refused")
     if method in BODY_METHODS:
         documents = [value for name, value in pairs if name == "query"]
         if any(_GRAPHQL_WRITE.search(document) for document in documents):
@@ -354,8 +464,10 @@ def classify_request(  # noqa: PLR0913 - every part of a request decides what it
             _CREDENTIAL_FIELD.search(text)
             for text in (path, *(name for name, _value in pairs), *documents)
         ):
-            raise GatewayRefusedError("credential_change_refused")
-        return _WRITES[method]
+            if method != "POST" or not _only_creates_an_account(path, pairs, documents):
+                raise GatewayRefusedError("credential_change_refused")
+            return _SIGNUP
+        return _UPLOAD if content_type == MULTIPART_TYPE else _WRITES[method]
     ordinary = (
         not _names_a_change(path)
         and all(name in _ORDINARY_HEADERS for name, _value in added)
@@ -394,6 +506,43 @@ def _replaces_a_built_in(names: Iterable[str]) -> bool:
     # "constructor.prototype" is a way to reach the shared object, not a replacement.
     targets = _BUILT_IN - ({"constructor"} if "prototype" in parts else set())
     return bool(parts & _SHARED_OBJECT and parts & targets)
+
+
+def _reaches_inside_a_shared_object(name: str) -> bool:
+    """Return whether a field such as ``__proto__[a][b]`` puts an object on every object."""
+    parts = [part for part in re.split(r"[.\[\]]+", name) if part]
+    shared = [index for index, part in enumerate(parts) if part in _SHARED_OBJECT]
+    return bool(shared) and len(parts) - shared[0] > _SHARED_AND_ITS_PROPERTY
+
+
+def _shares_an_object(body: str) -> bool:
+    """Return whether a JSON body gives every object a property that is itself an object.
+
+    Code that walks over the properties of an object then walks into this one as well. One
+    such request made every database query of a lab application fail until it was restarted.
+    A plain text value shows the same weakness.
+    """
+
+    class Fields(list[tuple[str, Any]]):
+        """The members of one JSON object, repeated names included."""
+
+    def unsafe(value: Any) -> bool:
+        if not isinstance(value, Fields):
+            return isinstance(value, list) and any(unsafe(item) for item in value)
+        return any(
+            (
+                name in _SHARED_OBJECT
+                and isinstance(inner, Fields)
+                and any(isinstance(item, list) for _name, item in inner)
+            )
+            or unsafe(inner)
+            for name, inner in value
+        )
+
+    try:
+        return unsafe(json.loads(body or "{}", object_pairs_hook=Fields))
+    except (ValueError, RecursionError) as error:
+        raise GatewayRefusedError("body_not_readable") from error
 
 
 def _body_text(response: HttpCaptureResponse) -> str:
@@ -440,6 +589,7 @@ class TargetGateway:
         self._sleep = sleep
         self._actions = ActionRepository(session)
         self._task_id: TaskId | None = None
+        self._login_tests: Counter[str] = Counter()
         self._sequence = 0
         self.captures: dict[str, Capture] = {}
         self.refusals: Counter[str] = Counter()
@@ -558,6 +708,52 @@ class TargetGateway:
             self.refusals[error.code] += 1
             raise
 
+    def try_login(self, account: str) -> Capture:
+        """Log in with a wrong password, as a supplied account or as one that cannot exist.
+
+        For seeing whether the two are answered differently. Nobody else's account is ever
+        tried, and a supplied one is logged in correctly right after.
+        """
+        identities = self._identities
+        try:
+            if identities is None or identities.login is None:
+                raise GatewayRefusedError("no_login_configured")
+            if identities.login.csrf_field is not None:
+                raise GatewayRefusedError("login_test_not_supported")
+            if account and (account not in identities.names or self._withheld(account)):
+                raise GatewayRefusedError("unknown_identity")
+            allowed = _WRONG_LOGINS_PER_ROLE if account else _INVENTED_LOGINS_PER_ROLE
+            used = identities.wrong_logins.get(account, 0)
+            if self._login_tests[account] >= allowed or (
+                account and used >= _WRONG_LOGINS_PER_RUN
+            ):
+                raise GatewayRefusedError("login_test_limit_reached")
+        except GatewayRefusedError as error:
+            self.refusals[error.code] += 1
+            raise
+        invented = f"nobody-{new_identifier()[-12:]}@example.com"
+        wanted = _Wanted(
+            "POST",
+            f"{identities.base_url.rstrip('/')}{identities.login.path}",
+            content_type=identities.login.content_type,
+            body=login_attempt_body(identities.login, account, invented),
+            login_test=True,
+        )
+        capture = self._perform(wanted)
+        self._login_tests[account] += 1
+        identities.wrong_logins[account] = used + 1
+        if account:
+            self.log_in(account)
+        return capture
+
+    def _withheld(self, identity: str) -> bool:
+        """Return whether this account is kept back for the verifier."""
+        return (
+            self._role == "hunter"
+            and self._identities is not None
+            and identity in self._identities.stand_ins
+        )
+
     def _noted(self, capture: Capture, note: str) -> Capture:
         noted = replace(capture, note=note)
         self.captures[capture.evidence_id] = noted
@@ -599,7 +795,11 @@ class TargetGateway:
         if identity:
             if any(name.strip().lower() in _CREDENTIAL_HEADERS for name, _ in wanted.headers):
                 raise GatewayRefusedError("identity_with_credential_header_refused")
-            if self._identities is None or identity not in self._identities.names:
+            if (
+                self._identities is None
+                or identity not in self._identities.names
+                or self._withheld(identity)
+            ):
                 raise GatewayRefusedError("unknown_identity")
             if identity in self._identities.failures:
                 raise GatewayRefusedError("identity_login_failed")
@@ -608,6 +808,7 @@ class TargetGateway:
                 raise GatewayRefusedError("identity_not_for_this_origin")
         if (
             method in BODY_METHODS
+            and not wanted.login_test
             and self._identities is not None
             and self._identities.is_login_path(target)
         ):
@@ -632,15 +833,22 @@ class TargetGateway:
         self._require_usable(wanted, target)
         if self._refuse_source and _reads_source(wanted):
             raise GatewayRefusedError("source_code_refused")
-        action_type = classify_request(
-            target,
-            query,
-            method=method,
-            content_type=wanted.content_type,
-            body=body,
-            headers=wanted.headers,
-            fragment=fragment,
+        action_type = (
+            _LOGIN_TEST
+            if wanted.login_test
+            else classify_request(
+                target,
+                query,
+                method=method,
+                content_type=wanted.content_type,
+                body=body,
+                headers=wanted.headers,
+                fragment=fragment,
+            )
         )
+        if action_type == _SIGNUP and wanted.identity:
+            raise GatewayRefusedError("credential_change_refused")
+        self._require_no_outside_host(wanted, query, fragment)
         try:
             draft = HttpCaptureRequest(
                 action_id=new_action_id(),
@@ -658,6 +866,21 @@ class TargetGateway:
         except DomainValidationError as error:
             raise GatewayRefusedError("invalid_request") from error
         return action_type, draft
+
+    def _require_no_outside_host(self, wanted: _Wanted, query: str, fragment: str) -> None:
+        """Refuse an address that would lead the target, or its users, to somebody else."""
+        mission = self.require_live()
+        scope = ScopeRepository(self._session).get(mission.engagement_id)
+        if scope is None:
+            raise HuntHaltedError("engagement_scope_unavailable")
+        pairs = parse_qsl(query, keep_blank_values=True)
+        if wanted.method in BODY_METHODS:
+            pairs += _body_pairs(wanted.content_type, wanted.body)
+        values = [_decoded(text) for pair in pairs for text in pair]
+        values += [_decoded(fragment), _decoded(urlsplit(wanted.url).path)[1:]]
+        headers = [(name, _decoded(value)) for name, value in wanted.headers]
+        if names_outside_host(values, headers, scope):
+            raise GatewayRefusedError("outside_host_refused")
 
     def _send_together(self, wanted: _Wanted, bodies: Sequence[str]) -> list[Capture | str]:
         mission = self.require_live()
@@ -781,8 +1004,25 @@ class TargetGateway:
             fragment=request.fragment,
             burst=request.burst,
         )
+        if self._changes_rights(capture, request.content_type):
+            capture = replace(capture, note=RIGHTS_NOTE)
         self.captures[capture.evidence_id] = capture
         return capture
+
+    def _changes_rights(self, capture: Capture, content_type: str) -> bool:
+        """Note a request that may have given an account other rights than it had."""
+        if self._identities is None or capture.method not in _WRITES:
+            return False
+        change = rights_change(
+            method=capture.method,
+            target=capture.target,
+            identity=capture.identity,
+            status=capture.status_code,
+            fields=_fields_sent(content_type, capture.request_body),
+        )
+        if change:
+            self._identities.rights_changes.append(change)
+        return bool(change)
 
     def _page_transport(
         self, mission: Mission, request: HttpCaptureRequest, *, at: datetime
@@ -892,6 +1132,12 @@ class TargetGateway:
         self._session.commit()
         return stored
 
+    def requests_left(self) -> tuple[int, int]:
+        """Return how many requests the mission still permits, and how many in one minute."""
+        mission = self.require_live()
+        left = BudgetGate(self._session, mission).sustained_requests(at=self._clock())
+        return left, mission.budget.requests_per_minute_per_domain
+
     def _await_budget(
         self, waiting: Iterable[Stored[Action]], *, host: str, count: int = 1
     ) -> Mission:
@@ -993,5 +1239,6 @@ __all__ = [
     "GatewayRefusedError",
     "HuntHaltedError",
     "TargetGateway",
+    "Upload",
     "classify_request",
 ]
