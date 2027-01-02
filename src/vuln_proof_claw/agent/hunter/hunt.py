@@ -25,6 +25,7 @@ from vuln_proof_claw.agent.hunter.claims import (
     ClaimRejectedError,
     Proof,
     check_proof,
+    provable_text,
     same_kind,
 )
 from vuln_proof_claw.agent.hunter.coverage import (
@@ -152,7 +153,9 @@ accounts or to a record you created, unless writing to another's record is what 
 a check that holds for one request at a time may not hold for several at once. Show the limit \
 with single requests first, then the responses that passed it.
 - Your tests will be repeated by someone else. If a test uses up something limited, use as \
-little of it as you can, and put back or release what you took.
+little of it as you can, and put back or release what you took. If it cannot be put back, \
+nobody may be able to repeat the test: read how much is left immediately before and after it, \
+and list those requests in setup_evidence_ids.
 - Where the approval below covers it: compare failed logins with try_login; write \
 {{{{new-password}}}} as the password when signing up, and use addresses at example.com; upload \
 only harmless text, or an SVG or HTML file with your own marker, and look at how it is served \
@@ -244,6 +247,10 @@ critical claim it also needs a control response.
 - 'refuted' needs a response from the claimed endpoint showing that the claim does not hold.
 - If you were blocked, the target failed, or the responses do not settle it, the verdict is \
 'insufficient'. A request that was not sent is not evidence that the claim is false.
+- If you cannot repeat the test because what it needs is used up, and no fresh account or \
+stand-in has any, the verdict is 'insufficient' with 'used_up'. That says nothing for or \
+against the claim. A limit that holds after it was reached does not refute a claim about \
+passing it.
 - In the reason, describe only requests you actually made.
 
 {_UNTRUSTED}
@@ -309,8 +316,23 @@ class Claim:
     reason: str = ""
     verifier_outcome: Outcome | None = None
     verifier_evidence_ids: tuple[str, ...] = ()
+    #: The verifier could not repeat the test, because what it needs was already gone.
+    used_up: bool = False
     #: The part whose tester reported it. Empty when one tester did everything.
     area: str = ""
+
+    def recorded(self) -> list[str]:
+        """Return what code recorded when the claim was made: the requests and their answers.
+
+        For a claim nobody can repeat, this is what a person has to judge it by.
+        """
+        shown = dict.fromkeys((*self.setup, *(self.together or (self.proof.payload,))))
+        return [
+            f"{item.method} {item.address} as {item.identity or 'no login'}"
+            f"{' (sent together)' if item.burst else ''}: HTTP {item.status_code}, "
+            f"evidence {item.evidence_id}"
+            for item in shown
+        ]
 
     def as_document(self) -> dict[str, object]:
         return {
@@ -328,6 +350,8 @@ class Claim:
             "status": self.finding.status.value,
             "verdict": None if self.verdict is None else self.verdict.value,
             "verifier_statement": self.reason,
+            "used_up": self.used_up,
+            "recorded": self.recorded() if self.used_up else [],
             "evidence_ids": list(self.finding.evidence_ids),
             "control_evidence_ids": list(self.finding.control_evidence_ids),
             "verifier_evidence_ids": list(self.verifier_evidence_ids),
@@ -1257,7 +1281,7 @@ class Hunt:
             claim
             for claim in self._report.claims
             if claim.area != area
-            and claim.verdict not in {Verdict.REFUTED, Verdict.INSUFFICIENT}
+            and (claim.used_up or claim.verdict not in {Verdict.REFUTED, Verdict.INSUFFICIENT})
             and (
                 (finding.cwe_id is not None and claim.finding.cwe_id == finding.cwe_id)
                 or place
@@ -1394,7 +1418,8 @@ class Hunt:
             done(result)
             self._progress(f"verdict {index}: {claim.verdict}")
             if claim.verdict is not Verdict.CONFIRMED:
-                self._board.post("the verifier", f"{claim.finding.title}: {claim.verdict}")
+                why = ", what it needs is used up, so do not test it again" if claim.used_up else ""
+                self._board.post("the verifier", f"{claim.finding.title}: {claim.verdict}{why}")
 
         team.add("verifier", conversation, finished)
 
@@ -1494,6 +1519,18 @@ class Hunt:
     ) -> None:
         verdict = Verdict(arguments["verdict"])
         evidence: tuple[str, ...] = ()
+        used_up = arguments["unsettled_because"] == "used_up"
+        if used_up:
+            if verdict is not Verdict.INSUFFICIENT:
+                raise ClaimRejectedError("'used_up' goes with the verdict 'insufficient' only")
+            shown = gateway.captures.get(arguments["payload_evidence_id"])
+            quote = arguments["proof_quote"]
+            if shown is None or not quote.strip() or quote not in provable_text(shown):
+                raise ClaimRejectedError(
+                    "'used_up' needs a response you captured yourself that shows it, and the "
+                    "text in it that says so, copied exactly into proof_quote"
+                )
+            evidence = (shown.evidence_id,)
         if verdict is not Verdict.INSUFFICIENT:
             payload = gateway.captures.get(arguments["payload_evidence_id"])
             if payload is None:
@@ -1529,6 +1566,7 @@ class Hunt:
             if proof.control is not None:
                 evidence = (*evidence, proof.control.evidence_id)
         claim.verdict = verdict
+        claim.used_up = used_up
         claim.reason = arguments["reason"]
         claim.verifier_evidence_ids = evidence
 
@@ -1561,6 +1599,7 @@ class Hunt:
                 "run_id": self._report.run_id,
                 "finding_id": claim.finding.id,
                 "verdict": verdict.value,
+                "used_up": claim.used_up,
                 "verifier_outcome": (
                     None if claim.verifier_outcome is None else claim.verifier_outcome.value
                 ),

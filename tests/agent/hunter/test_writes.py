@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -25,9 +26,9 @@ from vuln_proof_claw.agent.hunter.gateway import (
     GatewayRefusedError,
     classify_request,
 )
-from vuln_proof_claw.agent.hunter.hunt import Verdict
+from vuln_proof_claw.agent.hunter.hunt import HuntReport, Verdict
 from vuln_proof_claw.domain.autonomous import MissionBudget
-from vuln_proof_claw.domain.enums import ActionState
+from vuln_proof_claw.domain.enums import ActionState, FindingStatus
 from vuln_proof_claw.evidence.persistence import PersistentEvidenceStore
 from vuln_proof_claw.execution.http_capture import (
     HttpCaptureRequest,
@@ -317,6 +318,53 @@ def test_a_race_has_to_be_repeated_as_a_race(world: World) -> None:
     assert "2 of these were sent at the same moment" in verifier.requests[0][0]["content"]
     assert [claim.verdict for claim in result.claims] == [Verdict.CONFIRMED]
     assert result.as_document()["claims"][0]["sent_together"] == 2  # type: ignore[index]
+
+
+def _race_then(world: World, *steps: Step) -> tuple[HuntReport, ScriptedModel]:
+    """A race is claimed, and the verifier finds the coupon already used."""
+    url = f"{world.lab.base}/api/coupon"
+    hunter = ScriptedModel(
+        _together(url, "{}", "{}"),
+        _write("POST", url, "{}"),
+        report(1, 2, "coupon redeemed"),
+        finish(),
+    )
+    verifier = ScriptedModel(_together(url, "{}", "{}"), *steps)
+    hunt = world.hunt(hunter, verifier=verifier, preset_id=world.preset(actions=POSTS))
+    return hunt.run(), verifier
+
+
+def test_a_claim_that_nobody_can_repeat_says_so_and_shows_what_was_recorded(world: World) -> None:
+    result, _verifier = _race_then(
+        world, verdict("insufficient", 0, None, "already used", because="used_up")
+    )
+
+    (claim,) = result.claims
+    document: Any = result.as_document()["claims"]
+    assert claim.verdict is Verdict.INSUFFICIENT
+    assert claim.finding.status is FindingStatus.NEEDS_MANUAL_REVIEW
+    assert document[0]["used_up"] is True
+    assert len(claim.verifier_evidence_ids) == 1
+    assert [line.count("(sent together): HTTP 200") for line in document[0]["recorded"]] == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("given", "answer"),
+    [
+        (verdict("refuted", 0, None, "already used", because="used_up"), "'insufficient' only"),
+        (verdict("insufficient", None, None, because="used_up"), "captured yourself that shows it"),
+        (verdict("insufficient", 0, None, "0 left", because="used_up"), "captured yourself that"),
+    ],
+)
+def test_used_up_has_to_be_shown_by_the_verifiers_own_response(
+    world: World, given: Step, answer: str
+) -> None:
+    unsettled = verdict("insufficient", None, None, because="other")
+    result, verifier = _race_then(world, given, unsettled)
+
+    assert answer in str(verifier.requests[2])
+    assert not result.claims[0].used_up
+    assert result.as_document()["claims"][0]["recorded"] == []  # type: ignore[index]
 
 
 def test_evidence_of_a_burst_survives_a_round_trip(world: World) -> None:

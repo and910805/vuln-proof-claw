@@ -112,6 +112,7 @@ def test_verifier_cannot_rule_without_its_own_capture_of_that_endpoint(world: Wo
         control_evidence_id="",
         proof_quote=BOB,
         reason="I retried for forty minutes.",
+        unsettled_because="not_applicable",
     )
     verifier = ScriptedModel(
         invented,

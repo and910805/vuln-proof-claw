@@ -579,7 +579,14 @@ def report(payload: int, control: int | None, quote: str, **overrides: Any) -> S
     return call("report_finding", **{**fields, **overrides})
 
 
-def verdict(value: str, payload: int | None, control: int | None, quote: str = "") -> Step:
+def verdict(
+    value: str,
+    payload: int | None,
+    control: int | None,
+    quote: str = "",
+    *,
+    because: str = "not_applicable",
+) -> Step:
     return call(
         "submit_verdict",
         verdict=value,
@@ -587,6 +594,7 @@ def verdict(value: str, payload: int | None, control: int | None, quote: str = "
         control_evidence_id="" if control is None else (lambda seen: seen[control]),
         proof_quote=quote,
         reason="observed",
+        unsettled_because=because,
     )
 
 

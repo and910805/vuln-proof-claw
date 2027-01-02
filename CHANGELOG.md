@@ -78,6 +78,8 @@ Notable changes are documented here. The format follows Keep a Changelog concept
 
 ### Fixed
 
+- A claim that cannot be repeated because the test used up what it needs is marked `used_up`
+  and listed with the recorded requests, instead of looking like one that was not reproduced.
 - A page visit no longer fails when a network interface of the machine comes or goes while
   the browser is being checked, before the target is contacted. The check is tried again, and
   a browser that cannot be checked is reported as such instead of as a transport failure.

@@ -350,13 +350,22 @@ SUBMIT_VERDICT: Final = ToolSpec(
     _object(
         verdict={"type": "string", "enum": ["confirmed", "refuted", "insufficient"]},
         payload_evidence_id=_text(
-            "Your own capture of the claimed endpoint. Empty only for 'insufficient'."
+            "Your own capture of the claimed endpoint. Empty only for 'insufficient', unless "
+            "unsettled_because is 'used_up'."
         ),
         control_evidence_id=_text("Your own comparable control capture, or an empty string."),
         proof_quote=_text(
             "For 'confirmed', text copied exactly from your payload response and absent from "
-            "your control. Otherwise an empty string."
+            "your control. For 'used_up', text copied exactly from the response that shows it. "
+            "Otherwise an empty string."
         ),
+        unsettled_because={
+            "type": "string",
+            "enum": ["not_applicable", "used_up", "other"],
+            "description": "Only for 'insufficient', otherwise 'not_applicable'. 'used_up' means "
+            "that what the test needs, such as the last free place, was already gone before your "
+            "test and nothing you may do brings it back. Cite your response that shows this.",
+        },
         reason=_text("What you observed and why it leads to this verdict."),
     ),
 )

@@ -944,10 +944,13 @@ def _print_hunt(report: HuntReport, *, json_output: bool) -> None:
             typer.echo(f"    sent shortly before: {item.method} {item.url} ({item.evidence_id})")
     for claim in report.claims:
         verdict = claim.verdict.value if claim.verdict else "untested"
+        verdict += ", cannot be repeated: used up" if claim.used_up else ""
         typer.echo(f"[{verdict}] [{claim.finding.severity.value}] {claim.finding.title}")
         sender = claim.proof.payload.identity or "no login"
         typer.echo(f"    {claim.proof.payload.method} {claim.proof.payload.url} ({sender})")
         typer.echo(f"    evidence: {', '.join(claim.finding.evidence_ids)}")
+        for line in claim.recorded() if claim.used_up else []:
+            typer.echo(f"    recorded: {line}")
     for key in (
         "requests_sent",
         "refusals",

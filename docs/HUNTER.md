@@ -255,6 +255,8 @@ Code therefore notes every successful `POST` or `PATCH` that names a role, a per
 | refuted | `rejected` |
 | insufficient, or the verifier never reached a verdict | `needs_manual_review` |
 
+Some tests use up what they need. If a race takes the last free places, the verifier can only see a limit that holds, which says nothing about whether it held before. The verdict then stays `insufficient`, but the claim is marked `used_up`. Code accepts the mark only with a response of the verifier's own and the text in it that shows nothing is left. The report lists under `recorded` every request the claim rests on, with its status code and evidence ID, so that a person can judge it or reset the target and repeat it. It is never counted as confirmed.
+
 The verifier's written reason is a model's statement. Rely on the evidence IDs, not on its description of what it did.
 
 ## Reading the result
