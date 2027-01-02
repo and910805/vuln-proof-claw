@@ -40,6 +40,8 @@ ACTION_RISK_LEVELS: Final = MappingProxyType(
         # Creates an account on the target with a password chosen here.
         "account_signup": RiskLevel.L2,
         "password_test": RiskLevel.L2,
+        # Logs in with a vendor default, or with an account that the target gave away.
+        "found_login": RiskLevel.L2,
         "file_upload": RiskLevel.L2,
         "post_exploitation": RiskLevel.L3,
         "privilege_escalation": RiskLevel.L3,

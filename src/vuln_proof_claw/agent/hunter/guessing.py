@@ -65,6 +65,9 @@ class AddressSearch:
     def left(self) -> int:
         return max(0, self.limit - self.tried)
 
+    def was_guess(self, method: str, path: str) -> bool:
+        return (method, path.rstrip("/")) in self._asked or path.endswith(f"/{_NOBODY}")
+
     def look(self, gateway: TargetGateway, method: str, paths: Sequence[str]) -> str:
         """Ask for each path without a login. Return what the model should read."""
         every = (path.strip().rstrip("/") for text in paths for path in spelled_out(text))

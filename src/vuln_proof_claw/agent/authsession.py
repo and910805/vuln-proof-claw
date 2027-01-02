@@ -378,6 +378,13 @@ class IdentitySessions:
         if state is not None and state.cookies:
             state.absorb(headers, keep=tuple(state.cookies))
 
+    def adopt(self, identity: str, state: SessionState | None) -> None:
+        """Hold a session that was not opened with configured credentials, or drop it."""
+        if state is None:
+            self._sessions.pop(identity, None)
+        else:
+            self._sessions[identity] = state
+
     def secrets(self) -> tuple[str, ...]:
         """Return every value that must be masked before a response is stored.
 

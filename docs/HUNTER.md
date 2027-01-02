@@ -26,6 +26,7 @@ vuln-proof-claw mission hunt MISSION_ID --entry https://app.example.com/ --max-c
 | `--verifier-model` | Model that tests claims | same as `--model` |
 | `--max-cost-usd` | Spending limit for the whole hunt | `5.0` |
 | `--max-turns` | Turns before the hunt is stopped | `80` |
+| `--testers` | Testers that work on different parts of the target at the same time. `1` hunts alone | `4` |
 | `--no-fallback` | Do not let the provider answer with another model when the chosen one declines | fallback on |
 | `--browser` | Let the model open pages in a browser | off |
 | `--no-source` | Refuse requests that read the application's own files through a weakness | off |
@@ -60,6 +61,7 @@ Code classifies each request from its contents. The model's own description is n
 | A file sent to an address, with a name and contents the model chose | `file_upload` (L2): sent only if `--preset` lists this type |
 | A `POST` to a sign-up address whose only credential is the placeholder `{{new-password}}`, sent without a test account | `account_signup` (L2): sent only if `--preset` lists this type |
 | A login with a wrong password, through `try_login` | `password_test` (L2): sent only if `--preset` lists this type |
+| A login with a vendor default, or with credentials a response gave away, through `log_in_found` | `found_login` (L2): sent only if `--preset` lists this type |
 | A file whose name holds an extension the server might run, in any position, or whose contents start a script | Never sent |
 | 2 to 10 requests at the same moment | Each is classified as above and needs its own approval. Plain reads become `exploit_attempt` |
 | A destructive verb in the path, a parameter or a body field, percent-encoded or JSON-escaped | Never sent |
@@ -83,6 +85,60 @@ With `guess_addresses` the model names addresses it expects an application of th
 Every guess passes the same classification, approval and rate limits as any other request and is stored as evidence. A guess by `POST` sends an empty JSON object and needs the `api_post_request` type. A guessed address does not count as examined, so the hunt is asked about it before it may end. The report lists the result under `addresses_guessed`. One call asks for at most 2,500 addresses, and for no more than ten minutes at the permitted rate. All guesses together may use half of the requests that the mission had left at the first one.
 
 The guesses arrive one after another and look like a scan. Where the rules of a programme forbid automated scanning, use `--address-guesses 0`.
+
+### Several testers at once
+
+By default one conversation maps the application and then divides it into parts, and
+`--testers` conversations test those parts at the same time. Only the wait for the model
+overlaps: every request, approval and piece of evidence is handled one after another in the
+calling thread, so the gateway's checks, the rate limits and the database behave exactly as
+they do for a single tester. `--testers 1` keeps the earlier behaviour, one conversation
+from beginning to end.
+
+Each tester has its own gateway and its own conversation. They share the test accounts, so
+they are told to read the current state before relying on it. What one of them learns can be
+passed on with `tell_others`, and an account that `log_in_found` opened is passed on by code.
+A claim is tested by a verifier beside the others instead of interrupting the tester who made
+it. Money already committed to calls that are still running counts against the limit, so
+several testers cannot together exceed `--max-cost-usd`.
+
+Every claim is announced to the other testers at once, and a claim that resembles one of
+theirs, by its CWE or by its address, is first sent back with the list. The tester then
+decides whether the same fix would remove both. Code does not decide it: one address can show
+several weaknesses, and one weakness can be shown at several addresses.
+
+When every part is done, code compares what all of them saw against what the target showed,
+and hands out what nobody looked at as further parts, up to twice.
+
+### Writing down many requests at once
+
+Some questions take dozens of requests that differ in one value, or a few that each need
+something from the answer before. With `run_requests` the model writes a list of up to 300
+requests as JSON: steps, values to repeat them for (a list or a range such as `1..50`),
+patterns that keep part of an answer for later steps, and a pattern that decides what is
+shown back instead of the body. `${b64:x}`, `${sha256:x}`, `${hs256:key:x}` and the others
+encode, hash or sign a value. It is not a programming language and there is no code to run:
+every request is classified, approved, budgeted, rate-limited and stored exactly as a single
+one, and a refused step stays refused. Answers that came out alike are listed once, with how
+long the first one took, so that an input which made the target wait can be quoted.
+
+### Logging in with an account nobody supplied
+
+With the `found_login` approval type the model may use `log_in_found` at a login page with
+credentials that a response of this run gave away, or leave them empty to have code try a
+short list of vendor defaults such as `admin`/`admin`. Code checks that the name and the
+password both appear in the evidence that is cited, so the model cannot guess its way in: it
+can only use what the target itself showed. The list of defaults lives in the code, not in
+the prompt. A login at one address is tried at most four times for one name and twenty times
+in all, and code first sends a login with credentials that cannot exist, so that success is
+decided by the difference between the two answers, not by a cookie that the target hands to
+everyone. An account that worked becomes another `identity` for the rest of the run, and its
+session is hidden from the model. Its password is not: the target showed it, or it is a
+known default, and a report has to name it. That a default
+account works is itself a finding, with the two logins as the payload and the control.
+
+This is off unless the preset lists `found_login`. Where the rules of a programme forbid
+trying credentials, leave it out.
 
 ### Requests at the same moment
 

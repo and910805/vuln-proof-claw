@@ -55,6 +55,7 @@ _CONFINEMENT_ARGS: Final = (
     "kPrefetchSchedulerTestingActiveSetSizeLimitForBurst/0",
 )
 _PRELOAD_CHECK_SECONDS: Final = 1.0
+_PRELOAD_CHECK_ATTEMPTS: Final = 4
 _PRELOAD_CHECK_PAGE: Final = (
     '<script type="speculationrules">{"prefetch": [{"source": "list", '
     '"eagerness": "immediate", "urls": ["/preloaded"]}]}</script>'
@@ -514,6 +515,25 @@ def _observation(event: dict[str, Any]) -> ObservedRequest:
     )
 
 
+async def _open_check_page(context: Any, address: str) -> None:
+    """Open our own page, again if a network interface of this machine came or went.
+
+    Chromium then drops what it is loading, even from loopback. Only this page is opened
+    again: no request has reached the target yet, so nothing can be sent twice. It gets a
+    new tab, because the error page still loading in the old one would interrupt it.
+    """
+    for attempt in range(1, _PRELOAD_CHECK_ATTEMPTS + 1):
+        try:
+            await (await context.new_page()).goto(address)
+        except Exception as error:
+            if "ERR_NETWORK_CHANGED" in str(error) and attempt < _PRELOAD_CHECK_ATTEMPTS:
+                continue
+            raise RuntimeError(
+                f"the browser could not be checked before use: {type(error).__name__}: {error}"
+            ) from error
+        return
+
+
 async def _require_no_preloading(browser: Any) -> None:
     """Refuse a browser that preloads, tried on a page of our own on loopback.
 
@@ -538,8 +558,8 @@ async def _require_no_preloading(browser: Any) -> None:
     context = None
     try:
         context = await browser.new_context()
-        page = await context.new_page()
-        await page.goto(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/")
+        port = server.sockets[0].getsockname()[1]
+        await _open_check_page(context, f"http://127.0.0.1:{port}/")
         with suppress(TimeoutError):
             await asyncio.wait_for(preloaded.wait(), _PRELOAD_CHECK_SECONDS)
     finally:

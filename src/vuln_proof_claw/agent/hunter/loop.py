@@ -7,7 +7,7 @@ has its own outcome and only one of them means the work was completed.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, Protocol
@@ -74,10 +74,47 @@ class SpendingMeter(Protocol):
 
     def record(self, turn: ModelTurn) -> None: ...
 
+    def release(self) -> None: ...
+
     def remaining(self) -> str: ...
 
 
-def run_loop(  # noqa: PLR0911, PLR0912, PLR0913 - one return per named ending
+@dataclass(frozen=True, slots=True)
+class ModelRequest:
+    """One call that a conversation is waiting for."""
+
+    model: ModelClient
+    system: str
+    tools: Sequence[ToolSpec]
+    messages: Sequence[dict[str, Any]]
+
+    def complete(self) -> ModelTurn:
+        return self.model.complete(system=self.system, tools=self.tools, messages=self.messages)
+
+
+#: A conversation that stops wherever it needs the model. Whoever drives it makes the call,
+#: so that several conversations can wait at the same time while everything else they do
+#: still happens one step after another.
+Conversation = Generator[ModelRequest, ModelTurn, LoopResult]
+
+
+def run_loop(conversation: Conversation) -> LoopResult:
+    """Drive one conversation to its end."""
+    try:
+        request = next(conversation)
+        while True:
+            try:
+                turn = request.complete()
+            except ModelCallError as error:
+                request = conversation.throw(error)
+            else:
+                request = conversation.send(turn)
+    except StopIteration as ended:
+        result: LoopResult = ended.value
+        return result
+
+
+def converse(  # noqa: PLR0911, PLR0912, PLR0913 - one return per named ending
     model: ModelClient,
     *,
     system: str,
@@ -87,8 +124,8 @@ def run_loop(  # noqa: PLR0911, PLR0912, PLR0913 - one return per named ending
     meter: SpendingMeter,
     max_turns: int,
     require_live: Callable[[], object],
-) -> LoopResult:
-    """Run until the model ends the task or something else ends it first.
+) -> Conversation:
+    """Go on until the model ends the task or something else ends it first.
 
     The conversation only ever grows. Rewriting earlier turns would invalidate the
     prompt cache on every call, which is what makes long agent runs expensive, and
@@ -110,8 +147,9 @@ def run_loop(  # noqa: PLR0911, PLR0912, PLR0913 - one return per named ending
         if blocked is not None:
             return LoopResult(blocked, turn_index - 1)
         try:
-            turn = model.complete(system=system, tools=tools, messages=messages)
+            turn = yield ModelRequest(model, system, tools, tuple(messages))
         except ModelCallError as error:
+            meter.release()
             return LoopResult(Outcome.API_ERROR, turn_index - 1, str(error))
         meter.record(turn)
         prompt_estimate = turn.usage.prompt_tokens + turn.usage.output_tokens
@@ -215,4 +253,13 @@ def _estimate(*texts: str) -> int:
     return sum(len(text) for text in texts) // 2
 
 
-__all__ = ["LoopResult", "Outcome", "SpendingMeter", "ToolReply", "run_loop"]
+__all__ = [
+    "Conversation",
+    "LoopResult",
+    "ModelRequest",
+    "Outcome",
+    "SpendingMeter",
+    "ToolReply",
+    "converse",
+    "run_loop",
+]

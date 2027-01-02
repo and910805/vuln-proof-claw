@@ -754,7 +754,9 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
             help="Approval preset used for exploit-shaped requests. Without one, they are "
             "refused and only ordinary requests are sent. POST needs one that lists "
             "api_post_request, and PATCH one that lists api_patch_request. file_upload, "
-            "account_signup and password_test allow uploads, new accounts and failed logins.",
+            "account_signup and password_test allow uploads, new accounts and failed logins. "
+            "found_login allows logins with vendor defaults and with accounts the target "
+            "gives away.",
         ),
     ] = None,
     identities: Annotated[
@@ -824,6 +826,16 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
             help="Addresses the model may have tried that the target never mentioned; 0 for none.",
         ),
     ] = 1_500,
+    testers: Annotated[
+        int,
+        typer.Option(
+            "--testers",
+            min=1,
+            max=8,
+            help="Testers that work on different parts of the target at the same time. "
+            "1 hunts alone.",
+        ),
+    ] = 4,
     insecure_tls: Annotated[
         bool,
         typer.Option("--insecure-tls", help="Do not verify the target's TLS certificate."),
@@ -870,6 +882,7 @@ def mission_hunt_command(  # noqa: PLR0913, PLR0917 - Typer binds these as named
                     fixed_checks=fixed_checks,
                     recovery_wait_seconds=recovery_wait,
                     address_guesses=address_guesses,
+                    testers=testers,
                 ),
                 verifier_model=(
                     AnthropicModel(verifier_model, allow_fallback=fallback)

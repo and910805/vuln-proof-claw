@@ -12,13 +12,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
-from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 from sqlalchemy.orm import Session
 
@@ -89,12 +90,34 @@ _WRITES: Final = {"POST": "api_post_request", "PATCH": "api_patch_request"}
 _UPLOAD: Final = "file_upload"
 _SIGNUP: Final = "account_signup"
 _LOGIN_TEST: Final = "password_test"
+_FOUND_LOGIN: Final = "found_login"
 _JSON: Final = "application/json"
 #: Wrong passwords for one account: by one role, and in the whole run. Each is followed by a
 #: correct login, so that failures never add up to a lockout.
 _WRONG_LOGINS_PER_ROLE: Final = 2
 _WRONG_LOGINS_PER_RUN: Final = 8
 _INVENTED_LOGINS_PER_ROLE: Final = 3
+#: Accounts that products are shipped with. Written here so that the model cannot guess more.
+DEFAULT_LOGINS: Final = (
+    ("admin", "admin"),
+    ("admin", "password"),
+    ("admin", "admin123"),
+    ("administrator", "administrator"),
+    ("root", "root"),
+    ("user", "user"),
+    ("test", "test"),
+    ("guest", "guest"),
+    ("demo", "demo"),
+)
+#: Logins at one address with credentials that were not supplied: for one name, and in all.
+_FOUND_LOGINS_PER_NAME: Final = 4
+_FOUND_LOGINS_PER_ADDRESS: Final = 20
+_SHORTEST_FOUND_PASSWORD: Final = 4
+_LOGIN_ADDRESS: Final = re.compile(r"log[-_]?in|sign[-_]?in|auth|session|token", re.IGNORECASE)
+#: A response this late can show that an input made the target wait.
+_SLOW_MS: Final = 3_000
+_TOO_MANY: Final = 429
+_SERVER_ERROR: Final = 500
 
 _MAXIMUM_DECODING_ROUNDS: Final = 4
 _MAXIMUM_PLAIN_VALUE_LENGTH: Final = 200
@@ -235,6 +258,13 @@ class Capture:
     burst: str = ""
     #: What the gateway noticed about this response, for the model to read.
     note: str = ""
+    #: How long the target took. Zero when it was not measured.
+    elapsed_ms: int = 0
+
+    @property
+    def slow(self) -> str:
+        """Return a line that a quote may be taken from, or nothing if it was not slow."""
+        return f"[took at least {_SLOW_MS} ms]" if self.elapsed_ms >= _SLOW_MS else ""
 
     @property
     def url(self) -> str:
@@ -259,6 +289,8 @@ class _Wanted:
     view: Literal["", "browser"] = ""
     #: Written here and never by the model: a login with a wrong password.
     login_test: bool = False
+    #: Written here as well: a login with credentials that were found or are a default.
+    found_login: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -746,10 +778,140 @@ class TargetGateway:
             self.log_in(account)
         return capture
 
+    def log_in_found(  # noqa: PLR0913 - the parts of one login form
+        self,
+        url: str,
+        *,
+        username_field: str,
+        password_field: str,
+        content_type: str,
+        username: str = "",
+        password: str = "",
+        evidence_id: str = "",
+    ) -> tuple[str, list[Capture]]:
+        """Log in with an account the target gave away, or with the usual defaults.
+
+        Returns the name to use from now on, or nothing, and every response: first the one
+        to credentials that cannot exist, which is what a failed login looks like here.
+        """
+        try:
+            pairs = self._found_pairs(url, username, password, evidence_id)
+            names = (username_field, password_field)
+            invented = (f"nobody-{secrets.token_hex(4)}", f"wrong-{secrets.token_hex(6)}")
+            failed = self._found_login(url, names, content_type, invented, "found-none")
+            if self._identities is not None:
+                self._identities.sessions.adopt("found-none", None)
+            responses = [failed]
+            for pair in pairs:
+                name = self._try_found(url, names, content_type, pair, responses)
+                if name or responses[-1].status_code >= _TOO_MANY:
+                    return name, responses
+            return "", responses
+        except GatewayRefusedError as error:
+            self.refusals[error.code] += 1
+            raise
+
+    def _found_pairs(
+        self, url: str, username: str, password: str, evidence_id: str
+    ) -> list[tuple[str, str]]:
+        """Return the credentials that may be tried at this address."""
+        identities = self._identities
+        try:
+            path = _decoded(urlsplit(url).path)
+            parsed = normalize_target(url)
+        except (DomainValidationError, ValueError) as error:
+            raise GatewayRefusedError("invalid_url") from error
+        target = str(parsed)
+        if identities is None:
+            raise GatewayRefusedError("no_login_configured")
+        if (parsed.scheme, parsed.host, parsed.port) != identities.origin:
+            raise GatewayRefusedError("identity_not_for_this_origin")
+        if _LOGIN_ADDRESS.search(path) is None or (
+            _classified("POST", path) is EndpointRisk.DESTRUCTIVE
+        ):
+            raise GatewayRefusedError("not_a_login_address")
+        if username or password:
+            given = (username, password)
+            source = self.captures.get(evidence_id)
+            shown = source is not None and username in source.body and password in source.body
+            if (target, *given) not in identities.worked and not (
+                username and len(password) >= _SHORTEST_FOUND_PASSWORD and shown
+            ):
+                raise GatewayRefusedError("credentials_not_in_evidence")
+            pairs = [given]
+        else:
+            pairs = list(DEFAULT_LOGINS)
+        tried = identities.found_attempts
+        room = _FOUND_LOGINS_PER_ADDRESS - sum(
+            count for (address, _name), count in tried.items() if address == target
+        )
+        pairs = [pair for pair in pairs if tried[target, pair[0]] < _FOUND_LOGINS_PER_NAME][:room]
+        if not pairs:
+            raise GatewayRefusedError("found_login_limit_reached")
+        return pairs
+
+    def _try_found(
+        self,
+        url: str,
+        names: tuple[str, str],
+        content_type: str,
+        pair: tuple[str, str],
+        responses: list[Capture],
+    ) -> str:
+        """Try one pair. Return the name of the account if it logged in."""
+        identities = self._identities
+        if identities is None:  # pragma: no cover - checked before
+            raise GatewayRefusedError("no_login_configured")
+        target = responses[0].target
+        known = identities.worked.get((target, *pair))
+        if known is None and identities.found_attempts[target, pair[0]] >= _FOUND_LOGINS_PER_NAME:
+            return ""
+        name = known or f"found-{len(identities.found) + 1}"
+        identities.found_attempts[target, pair[0]] += 1
+        answer = self._found_login(url, names, content_type, pair, name)
+        responses.append(answer)
+        first = responses[0]
+        differs = answer.status_code != first.status_code or dict(answer.headers).get(
+            "location"
+        ) != dict(first.headers).get("location")
+        opened = bool(identities.sessions.cookie_header(name)) and answer.status_code < _TOO_MANY
+        if not opened or not (differs or identities.holds_token(name)):
+            identities.sessions.adopt(name, None)
+            return ""
+        identities.found[name] = f"{pair[0]} at {urlsplit(target).path}"
+        identities.worked[target, pair[0], pair[1]] = name
+        return name
+
+    def _found_login(
+        self,
+        url: str,
+        names: tuple[str, str],
+        content_type: str,
+        pair: tuple[str, str],
+        account: str,
+    ) -> Capture:
+        identities = self._identities
+        if identities is None:  # pragma: no cover - checked before
+            raise GatewayRefusedError("no_login_configured")
+        fields = dict(zip(names, pair, strict=True))
+        identities.expect_session(account, str(normalize_target(url)))
+        try:
+            return self._perform(
+                _Wanted(
+                    "POST",
+                    url,
+                    content_type=content_type,
+                    body=json.dumps(fields) if content_type == _JSON else urlencode(fields),
+                    found_login=True,
+                )
+            )
+        finally:
+            identities.stop_expecting()
+
     def _withheld(self, identity: str) -> bool:
         """Return whether this account is kept back for the verifier."""
         return (
-            self._role == "hunter"
+            self._role.startswith("hunter")
             and self._identities is not None
             and identity in self._identities.stand_ins
         )
@@ -761,6 +923,8 @@ class TargetGateway:
 
     def log_in(self, name: str) -> None:
         """Log an identity in, counting it against the request budget like any request."""
+        if self._identities is not None and name in self._identities.found:
+            raise GatewayRefusedError("found_account_not_renewed")
         if self._identities is None or name not in self._identities.names:
             raise GatewayRefusedError("unknown_identity")
         if name in self._identities.failures:
@@ -797,7 +961,7 @@ class TargetGateway:
                 raise GatewayRefusedError("identity_with_credential_header_refused")
             if (
                 self._identities is None
-                or identity not in self._identities.names
+                or identity not in self._identities.usable
                 or self._withheld(identity)
             ):
                 raise GatewayRefusedError("unknown_identity")
@@ -808,7 +972,7 @@ class TargetGateway:
                 raise GatewayRefusedError("identity_not_for_this_origin")
         if (
             method in BODY_METHODS
-            and not wanted.login_test
+            and not (wanted.login_test or wanted.found_login)
             and self._identities is not None
             and self._identities.is_login_path(target)
         ):
@@ -836,6 +1000,8 @@ class TargetGateway:
         action_type = (
             _LOGIN_TEST
             if wanted.login_test
+            else _FOUND_LOGIN
+            if wanted.found_login
             else classify_request(
                 target,
                 query,
@@ -954,7 +1120,9 @@ class TargetGateway:
             page = self._page_transport(mission, request, at=now)
             coordinator = HttpCaptureCoordinator(self._session, page)
         try:
+            started = time.monotonic()
             result = coordinator.capture(request, limits=self._limits, at=now)
+            elapsed = int((time.monotonic() - started) * 1000)
         except HttpCaptureError as error:
             self._session.rollback()
             self._cancel(self._stored(queued))
@@ -968,7 +1136,7 @@ class TargetGateway:
         self._session.commit()
         if result.evidence is None:
             raise GatewayRefusedError(result.error_code or "capture_failed")
-        return self._kept(request, result)
+        return self._kept(request, result, elapsed_ms=0 if request.view else elapsed)
 
     def _record_usage(self, mission: Mission, action: Action, *, at: datetime) -> None:
         UsageSampleRepository(self._session).add(
@@ -981,7 +1149,9 @@ class TargetGateway:
             )
         )
 
-    def _kept(self, request: HttpCaptureRequest, result: HttpCaptureResult) -> Capture:
+    def _kept(
+        self, request: HttpCaptureRequest, result: HttpCaptureResult, *, elapsed_ms: int = 0
+    ) -> Capture:
         """Return a stored response as the model may see it, and remember it."""
         if result.evidence is None or result.response is None:  # pragma: no cover - checked
             raise GatewayRefusedError("capture_failed")
@@ -1003,6 +1173,7 @@ class TargetGateway:
             view=request.view,
             fragment=request.fragment,
             burst=request.burst,
+            elapsed_ms=elapsed_ms,
         )
         if self._changes_rights(capture, request.content_type):
             capture = replace(capture, note=RIGHTS_NOTE)
@@ -1234,6 +1405,7 @@ class TargetGateway:
 
 
 __all__ = [
+    "DEFAULT_LOGINS",
     "ENGINE_NAME",
     "Capture",
     "GatewayRefusedError",

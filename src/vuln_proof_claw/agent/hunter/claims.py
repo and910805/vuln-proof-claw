@@ -57,6 +57,7 @@ def provable_text(capture: Capture) -> str:
         for name, value in capture.headers
         if name.lower() not in _VOLATILE_HEADERS
     ]
+    lines += [capture.slow] if capture.slow else []
     return "\n".join([*lines, "", capture.body])
 
 

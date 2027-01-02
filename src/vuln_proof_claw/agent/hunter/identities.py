@@ -11,6 +11,7 @@ import json
 import re
 import secrets
 import ssl
+from collections import Counter
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -25,6 +26,8 @@ from vuln_proof_claw.agent.authsession import (
     AuthenticationError,
     IdentitySessions,
     ProbeError,
+    SessionState,
+    extract_token,
 )
 from vuln_proof_claw.agent.hunter.tokens import SignedToken, read_token
 from vuln_proof_claw.config.identities import IdentityBundle, LoginFlow, ResolvedCredential
@@ -58,6 +61,12 @@ NEW_PASSWORD: Final = "{{new-password}}"  # noqa: S105 - a placeholder
 _WRONG_PASSWORD: Final = "{{wrong-password}}"  # noqa: S105 - a placeholder
 _USERNAME: Final = re.compile(r"\{\{username:([^{}]{1,64})\}\}")
 _REDIRECTS: Final = range(300, 400)
+#: Where a login answers with a token instead of a cookie.
+_TOKEN_FIELDS: Final = tuple(
+    f"{outer}{name}"
+    for outer in ("", "data.", "result.")
+    for name in ("token", "access_token", "accessToken", "jwt", "id_token", "idToken")
+)
 
 
 class IdentityLoginError(Exception):
@@ -104,10 +113,44 @@ class HuntIdentities:
         self._confirmed_denials: set[tuple[str, str, str]] = set()
         #: Successful requests of this run that may have changed an account's rights.
         self.rights_changes: list[str] = []
+        #: Accounts that were not supplied but found during the run, and what each one is.
+        self.found: dict[str, str] = {}
+        #: The address, name and password of every found account that could log in.
+        self.worked: dict[tuple[str, str, str], str] = {}
+        #: Logins tried with found or default credentials, for each address and name.
+        self.found_attempts: Counter[tuple[str, str]] = Counter()
+        self._expected: tuple[str, str] | None = None
 
     @property
     def names(self) -> tuple[str, ...]:
         return tuple(item.name for item in self._bundle.identities if item.credentials)
+
+    @property
+    def usable(self) -> tuple[str, ...]:
+        """Return every account a request may be sent as, supplied or found."""
+        return (*self.names, *self.found)
+
+    def expect_session(self, name: str, target: str) -> None:
+        """Keep the session that the next answer from this address opens, if it does."""
+        self.sessions.adopt(name, None)
+        self._expected = (name, target)
+
+    def stop_expecting(self) -> None:
+        self._expected = None
+
+    def take_session(self, request: HttpCaptureRequest, response: HttpCaptureResponse) -> None:
+        if self._expected is None or request.target != self._expected[1]:
+            return
+        (name, _target), self._expected = self._expected, None
+        state = SessionState()
+        state.absorb(response.headers, keep=())
+        tokens = (extract_token(response.body, field) for field in _TOKEN_FIELDS)
+        state.token = next((token for token in tokens if token), None)
+        if state.authenticated:
+            self.sessions.adopt(name, state)
+
+    def holds_token(self, name: str) -> bool:
+        return any(header == "authorization" for header, _ in self.sessions.cookie_header(name))
 
     @property
     def login(self) -> LoginFlow | None:
@@ -194,7 +237,8 @@ class HuntIdentities:
         An expired session answers every request with a refusal, which reads exactly like
         a target that checks access properly.
         """
-        if (name, target, str(status)) in self._confirmed_denials:
+        if name in self.found or (name, target, str(status)) in self._confirmed_denials:
+            # A found account is never renewed unasked, so its refusals are shown as they are.
             return False
         if status == _UNAUTHENTICATED:
             return True
@@ -350,11 +394,15 @@ class IdentityTransport(PinnedHttpTransport):
         self, request: HttpCaptureRequest, response: HttpCaptureResponse, before: tuple[str, ...]
     ) -> HttpCaptureResponse:
         """Keep a renewed session and mask every session value, old and new."""
-        if self._identities is not None and request.identity:
-            self._identities.sessions.keep_current(request.identity, response.headers)
+        if self._identities is not None:
+            self._identities.take_session(request, response)
+            if request.identity:
+                self._identities.sessions.keep_current(request.identity, response.headers)
         masked = sorted({*before, *self._secrets()}, key=len, reverse=True)
         # A wrong password that works anyway would hand out a real session.
         ours = bool(request.identity) or _WRONG_PASSWORD in request.body
+        if self._identities is not None and self._secrets() != before:
+            ours = True
         return mask_secrets(response, masked, issued_to_identity=ours)
 
 

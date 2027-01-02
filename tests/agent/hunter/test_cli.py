@@ -33,12 +33,16 @@ def _hunt(
     monkeypatch: pytest.MonkeyPatch,
     *steps: Step,
     options: tuple[str, ...] = ("--no-fixed-checks",),
+    testers: int = 1,
 ) -> tuple[int, str]:
     model = ScriptedModel(*steps)
     monkeypatch.setattr(_MODULE, "AnthropicModel", lambda *_args, **_options: model)
     result = CliRunner().invoke(
         command_line,
-        ["mission", "hunt", world.mission.id, "--entry", world.lab.base, "--json", *options],
+        [
+            *("mission", "hunt", world.mission.id, "--entry", world.lab.base, "--json"),
+            *("--testers", str(testers), *options),
+        ],
     )
     return result.exit_code, result.stdout
 

@@ -76,6 +76,12 @@ Notable changes are documented here. The format follows Keep a Changelog concept
   can confirm that the account does what it should not. Before, a claim was confirmed that held only
   because the account had become an administrator earlier in the run.
 
+### Fixed
+
+- A page visit no longer fails when a network interface of the machine comes or goes while
+  the browser is being checked, before the target is contacted. The check is tried again, and
+  a browser that cannot be checked is reported as such instead of as a transport failure.
+
 ### Security
 
 - `mission run --browser` now holds every browser HTTP(S) request to the full engagement
@@ -130,6 +136,26 @@ Notable changes are documented here. The format follows Keep a Changelog concept
   and consecutive-failure budgets.
 - Added engagement-level `auto_execute_l1` policy and Alembic revision
   `0009_engagement_l1_autonomy`.
+
+- `mission hunt` divides the work among several testers that run at the same time
+  (`--testers`, 4 by default; `1` keeps one conversation from beginning to end). One
+  conversation maps the target and splits it into parts; the testers take one part each,
+  pass facts to one another, and have their claims tested beside them. Only the wait for the
+  model overlaps, so every request, approval and piece of evidence is still handled one after
+  another, and money committed to calls that are still running counts against the limit.
+  Code hands out whatever nobody looked at as further parts. Claims are announced to the
+  other testers, and one that resembles theirs is sent back once for comparison.
+- `mission hunt` can write down up to 300 requests at once with `run_requests`: steps
+  repeated over a list or a range, patterns that keep part of an answer for a later step,
+  and encoding, hashing and signing of values. Nothing is executed and nothing bypasses the
+  gateway: each request is classified, approved, budgeted and stored as a single one would
+  be. How long the target took is reported and can be quoted as evidence.
+- `mission hunt` can log in with an account nobody supplied, under the new approval type
+  `found_login`, which no existing preset covers. The credentials must appear in a response
+  of the same run, or be one of a short list of vendor defaults held in code. A login with
+  credentials that cannot exist is sent first, so success is decided by the difference
+  between the two answers. The account becomes another identity, with its session
+  hidden from the model.
 
 ### Changed
 

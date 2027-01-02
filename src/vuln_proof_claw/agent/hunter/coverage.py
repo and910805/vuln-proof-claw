@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Final
 from urllib.parse import unquote, urlsplit
 
@@ -56,6 +56,28 @@ class Coverage:
     @property
     def gaps(self) -> tuple[str, ...]:
         return (*self.never_requested, *self.never_written, *self.never_without_login)
+
+    def divided(self, parts: int) -> list[Coverage]:
+        """Split the gaps among several testers, keeping neighbouring addresses together."""
+        places = sorted({_place(item) for item in self.gaps})
+        owner = {place: index * parts // len(places) for index, place in enumerate(places)}
+        shares = [
+            Coverage(
+                **{
+                    item.name: tuple(
+                        gap for gap in getattr(self, item.name) if owner[_place(gap)] == index
+                    )
+                    for item in fields(self)
+                }
+            )
+            for index in range(parts)
+        ]
+        return [share for share in shares if share.gaps]
+
+
+def _place(gap: str) -> str:
+    """Return the part of the application that a listed gap belongs to."""
+    return "/".join(gap.rpartition(" ")[2].split("/")[:3])
 
 
 def shape_of(path: str) -> str:
@@ -201,4 +223,17 @@ def reminder(coverage: Coverage, *, first: bool, seen: Sequence[str] = ()) -> st
     return "\n".join(lines)
 
 
-__all__ = ["Coverage", "coverage_of", "reminder", "shape_of"]
+def review() -> str:
+    """Return what a tester of one part is told the first time it says it is finished."""
+    return "\n".join(
+        [
+            "not finished yet. Go through these once for your part, and test those that apply and "
+            "that you have not tested:",
+            *(f"- {item}" for item in _REVIEW),
+            "Then call finish again. Put what you leave out in 'untested' by its path, with the "
+            "reason.",
+        ]
+    )
+
+
+__all__ = ["Coverage", "coverage_of", "reminder", "review", "shape_of"]

@@ -55,6 +55,8 @@ _EVIDENCE_ID = re.compile(r"evidence_id: (\S+)")
 PASSWORDS = {"alice": "alice-lab-value", "bob": "bob-lab-value"}
 #: A key in the shape AWS publishes in its own documentation.
 EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
+#: Who may use the lab's second login: a vendor default, and an account /leak gives away.
+STAFF = {"admin": "admin", "ops": "ops-lab-value"}
 
 
 def bearer_claims(header: str) -> dict[str, Any]:
@@ -116,6 +118,8 @@ class _Lab(BaseHTTPRequestHandler):
             token = f"sess-{new_identifier()}"
             self.server.sessions[token] = given["user"]  # type: ignore[attr-defined]
             self._reply(200, "welcome", ("Set-Cookie", f"sid={token}; Path=/; HttpOnly"))
+        elif self.path == "/staff/login":
+            self._staff_login(text)
         elif self.path == "/api/coupon":
             self._redeem(text)
         elif self.path == "/signup":
@@ -127,6 +131,17 @@ class _Lab(BaseHTTPRequestHandler):
             self._reply(200, f"found for {self._user() or 'guest'}: {text}")
         else:
             self._reply(401, "log in first")
+
+    def _staff_login(self, text: str) -> None:
+        """Log staff in. Everybody gets a cookie, so a cookie alone proves nothing."""
+        given = {name: values[0] for name, values in parse_qs(text).items()}
+        token = f"sess-{new_identifier()}"
+        cookie = ("Set-Cookie", f"sid={token}; Path=/; HttpOnly")
+        if STAFF.get(given.get("user", "")) != given.get("pass"):
+            self._reply(200, "wrong name or password", cookie)
+            return
+        self.server.sessions[token] = f"staff:{given['user']}"  # type: ignore[attr-defined]
+        self._reply(302, "", ("Location", "/staff"), cookie)
 
     def _redeem(self, text: str) -> None:
         """Redeem one coupon per body, with a gap between the check and the write."""
@@ -150,7 +165,7 @@ class _Lab(BaseHTTPRequestHandler):
         server.profile.update(json.loads(text))
         self._reply(200, "saved")
 
-    def _account(self, path: str) -> bool:
+    def _account(self, path: str) -> bool:  # noqa: PLR0912 - one branch per page
         """Answer the pages that need a session. Return whether this was one."""
         user = self._user()
         if path.startswith("/api/private/"):
@@ -179,6 +194,11 @@ class _Lab(BaseHTTPRequestHandler):
                 self._reply(200, "every account, as an administrator sees them")
             else:
                 self._reply(401, "administrators only")
+        elif path == "/staff":
+            if (user or "").startswith("staff:"):
+                self._reply(200, f"every order, for {user}")
+            else:
+                self._reply(403, "staff only")
         elif path == "/home":
             if user is None:
                 self._reply(302, "", ("Location", "/login"))
@@ -211,6 +231,8 @@ class _Lab(BaseHTTPRequestHandler):
                 )
         elif parts.path == "/env":
             body = f"DATABASE_URL=postgres://app:lab@db/shop\nAWS_KEY={EXAMPLE_KEY}\n"
+        elif parts.path == "/leak":
+            body = "backup job: ops / ops-lab-value"
         elif parts.path == "/js":
             body = "<title>js</title><script src='/app.js'></script>"
         elif parts.path == "/app.js":
@@ -465,7 +487,7 @@ class World:
             model,
             HuntConfig(
                 entry_url=self.lab.base,
-                **{"coverage_checks": 0, "fixed_checks": False, **config},
+                **{"coverage_checks": 0, "fixed_checks": False, "testers": 1, **config},
             ),
             verifier_model=verifier,
             identities=identities,

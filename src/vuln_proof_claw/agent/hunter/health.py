@@ -102,6 +102,10 @@ class TargetHealth:
     def down(self) -> bool:
         return bool(self.outages) and not self.outages[-1].recovered
 
+    def skip(self, gateway: TargetGateway) -> None:
+        """Treat what this gateway was handed from another one as already read."""
+        self._read[gateway.actor] = len(gateway.captures)
+
     def watch(self, gateway: TargetGateway) -> str:
         """Read what this gateway received since the last call.
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any, Final
 
+from vuln_proof_claw.agent.hunter.batch import BatchError, read_batch, run_batch
 from vuln_proof_claw.agent.hunter.gateway import (
     Capture,
     GatewayRefusedError,
@@ -29,7 +30,12 @@ _MATCH_CONTEXT: Final = 200
 
 #: Column widths in the database, so an overlong title is returned to the model instead of
 #: failing the insert.
-_LENGTH_LIMITS: Final = {"title": 300, "vulnerability_class": 100, "category": 100}
+_LENGTH_LIMITS: Final = {
+    "title": 300,
+    "vulnerability_class": 100,
+    "category": 100,
+    "script": 30_000,
+}
 _DEFAULT_LENGTH_LIMIT: Final = 8_000
 
 _REFUSAL_HELP: Final = {
@@ -53,6 +59,14 @@ _REFUSAL_HELP: Final = {
     "login_test_not_supported": "This login form needs a one-time token, which try_login cannot "
     "supply. Record a lead.",
     "no_login_configured": "No login is configured for this target.",
+    "not_a_login_address": "The address does not look like a login.",
+    "credentials_not_in_evidence": "Only credentials that a response of this run shows may be "
+    "tried. Cite the evidence_id of a response that contains both the name and the password, or "
+    "leave both empty to try the usual defaults.",
+    "found_login_limit_reached": "No more logins may be tried here. That is a limit of this tool "
+    "and says nothing about the target.",
+    "found_account_not_renewed": "This account was found during the run. Use log_in_found with "
+    "its name and password to give it a new session.",
     "built_in_overwrite_refused": "Replacing a built-in function for every object would stop "
     "the application. Use a property name of your own.",
     "shared_object_value_refused": "Giving every object a property that is itself an object or "
@@ -208,6 +222,67 @@ OPEN_PAGE: Final = ToolSpec(
         identity=_text("Name of a supplied account, or an empty string for no login."),
     ),
 )
+RUN_REQUESTS: Final = ToolSpec(
+    "run_requests",
+    "Send up to 300 requests in one turn, written down as a list. Use it whenever a question "
+    "needs more than a few requests: a parameter tried with many inputs, an identifier over a "
+    "range, one request as every account, a value read out piece by piece, or steps that each need "
+    "something from the answer before. Every request is held to the same rules and approvals as "
+    "http_request and is stored with its own evidence_id. Answers that came out alike are listed "
+    "once, with how long the first one took.",
+    _object(
+        script=_text(
+            'JSON such as {"values": {"n": "1..40", "who": ["", "alice"]}, "steps": [{"method": '
+            '"GET", "url": "https://host/item/${n}", "identity": "${who}", "body_type": "form", '
+            '"body": "", "headers": ["Name: value"], "save": {"code": "code=([a-z0-9]+)"}}], '
+            '"show": "owner[^,]*"}. body_type is none, json or form. All steps run in order for '
+            "every combination of the values. 'save' keeps what a pattern finds in the headers and "
+            "body of an answer, for later steps of the same combination as ${code}. 'show' is a "
+            "pattern whose matches are listed instead of the body. ${url:x}, ${hex:x}, ${b64:x}, "
+            "${b64url:x}, ${md5:x}, ${sha1:x}, ${sha256:x} and ${hs256:key:x} give the encoded, "
+            "hashed or signed text, and may contain other references. Only 'url' is required."
+        ),
+    ),
+)
+LOG_IN_FOUND: Final = ToolSpec(
+    "log_in_found",
+    "Log in at any login page of the target with an account that nobody supplied. Give a name and "
+    "password that a response of this run shows, or leave both empty to have code try a short "
+    "list of vendor defaults such as admin and admin. Needs its own approval. If it works you get "
+    "a name to use as 'identity' from then on. That a default account works is itself a finding: "
+    "report it with the login that worked as the payload and the failed one as the control. Use "
+    "such an account only to look at what it can reach, and never change its password.",
+    _object(
+        login_url=_text("Absolute URL that the login form is sent to."),
+        body_type={"type": "string", "enum": ["form", "json"]},
+        username_field=_text("Name of the field for the user name, as the form has it."),
+        password_field=_text("Name of the field for the password, as the form has it."),
+        username=_text("The name found, or an empty string for the defaults."),
+        password=_text("The password found, or an empty string for the defaults."),
+        evidence_id=_text("The response that shows both, or an empty string for the defaults."),
+    ),
+)
+TELL_OTHERS: Final = ToolSpec(
+    "tell_others",
+    "Leave a short note for the other testers: a fact about the application that helps their "
+    "part, such as how an identifier is built, or a change you made to an account they use. "
+    "Findings and accounts that log_in_found opened are passed on without this.",
+    _object(note=_text("One or two sentences.")),
+)
+DIVIDE_WORK: Final = ToolSpec(
+    "divide_work",
+    "End your part by dividing the application among testers who work at the same time. They see "
+    "the addresses you found and what you write here, but not your conversation.",
+    _object(
+        areas={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "3 to 12 parts, the most promising first. Each starts with a short name "
+            "and a colon, then the addresses it covers and what about them could go wrong.",
+        },
+        summary=_text("How the application works, in a few sentences every tester should know."),
+    ),
+)
 READ_EVIDENCE: Final = ToolSpec(
     "read_evidence",
     "Read more of a response already captured in this run, without contacting the target. "
@@ -288,18 +363,24 @@ SUBMIT_VERDICT: Final = ToolSpec(
 
 HUNTER_TOOLS: Final = (
     HTTP_REQUEST,
+    RUN_REQUESTS,
     SEND_TOGETHER,
     TRY_LOGIN,
+    LOG_IN_FOUND,
     LOG_IN_AGAIN,
     READ_EVIDENCE,
     RECORD_LEAD,
     REPORT_FINDING,
     FINISH,
 )
+#: For whoever maps the application before it is divided.
+SCOUT_TOOLS: Final = (HTTP_REQUEST, RUN_REQUESTS, READ_EVIDENCE, DIVIDE_WORK)
 VERIFIER_TOOLS: Final = (
     HTTP_REQUEST,
+    RUN_REQUESTS,
     SEND_TOGETHER,
     TRY_LOGIN,
+    LOG_IN_FOUND,
     LOG_IN_AGAIN,
     READ_EVIDENCE,
     SUBMIT_VERDICT,
@@ -365,6 +446,38 @@ def _upload(text: str) -> Upload:
         media_type=given["type"],
         content=given["content"],
         fields=tuple(given["fields"].items()),
+    )
+
+
+def run_requests(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+    try:
+        return ToolReply(run_batch(gateway, read_batch(arguments["script"])))
+    except BatchError as error:
+        raise ToolInputError(str(error)) from error
+
+
+def log_in_found(gateway: TargetGateway, arguments: dict[str, Any]) -> ToolReply:
+    try:
+        name, responses = gateway.log_in_found(
+            arguments["login_url"],
+            username_field=arguments["username_field"],
+            password_field=arguments["password_field"],
+            content_type=_CONTENT_TYPES[arguments["body_type"]],
+            username=arguments["username"],
+            password=arguments["password"],
+            evidence_id=arguments["evidence_id"],
+        )
+    except GatewayRefusedError as error:
+        return _refused(error)
+    shown = [responses[0]] if len(responses) == 1 else [responses[0], responses[-1]]
+    texts = [_render(item, _SHORTEST_PREVIEW) for item in shown]
+    result = (
+        f"logged in; use the identity '{name}' from now on. Request one of its pages to make sure."
+        if name
+        else f"none of {len(responses) - 1} logins worked"
+    )
+    return ToolReply(
+        "\n\n".join([result, "With credentials that cannot exist:", texts[0], "Last:", *texts[1:]])
     )
 
 
@@ -470,6 +583,7 @@ def _render(capture: Capture, limit: int = _PREVIEW_CHARACTERS) -> str:
     sender = f" as {capture.identity}" if capture.identity else ""
     opened = "opened in a browser: " if capture.view else ""
     note = f"note: {capture.note}\n" if capture.note else ""
+    note += f"{capture.slow}\n" if capture.slow else ""
     return (
         f"evidence_id: {capture.evidence_id}\n"
         f"request: {opened}{capture.method} {capture.address}{sender}\n{note}"
@@ -479,25 +593,32 @@ def _render(capture: Capture, limit: int = _PREVIEW_CHARACTERS) -> str:
 
 
 __all__ = [
+    "DIVIDE_WORK",
     "FINISH",
     "GUESS_ADDRESSES",
     "HTTP_REQUEST",
     "HUNTER_TOOLS",
     "LOG_IN_AGAIN",
+    "LOG_IN_FOUND",
     "OPEN_PAGE",
     "READ_EVIDENCE",
     "RECORD_LEAD",
     "REPORT_FINDING",
+    "RUN_REQUESTS",
+    "SCOUT_TOOLS",
     "SEND_TOGETHER",
     "SUBMIT_VERDICT",
+    "TELL_OTHERS",
     "TRY_LOGIN",
     "VERIFIER_TOOLS",
     "ToolInputError",
     "arguments_of",
     "http_request",
     "log_in_again",
+    "log_in_found",
     "open_page",
     "read_evidence",
+    "run_requests",
     "send_together",
     "try_login",
 ]
